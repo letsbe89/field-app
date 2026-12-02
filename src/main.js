@@ -1,0 +1,763 @@
+import './styles.css';
+import { APP, LIMITS, METHODS, STALE_DAYS } from './config.js';
+import { esc, rid, kb, fmt2, stamp, toast } from './util.js';
+import * as C from './calc.js';
+import * as db from './db.js';
+import { parseBase } from './base.js';
+import { buildExports } from './exporter.js';
+import { compressImage } from './image.js';
+
+const LIST_MAX = 60;
+const PLANTS = ['전체', '1공장', '2공장', '3공장'];
+const JUDGE_CLS = { 합격: 'ok', 관찰: 'warn', 불합격: 'bad', '': 'none' };
+
+const S = {
+  D: null,          // {eq, pts, insp, policy}
+  meta: null,       // {exportedAt, dataVersion}
+  idx: null,
+  queue: [],        // 설비 단위 저장 입력
+  inspector: '',
+  view: 'list',
+  q: '',
+  plant: '전체',
+  dueOnly: false,
+  ed: null,
+  dirty: false,
+  sel: new Set(),   // 내보내기 화면에서 고른 항목
+  exports: [],      // 만든 ZIP [{name, blob, itemIds, eqCount, oversize, done}]
+  busy: false,
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const app = () => $('#app');
+
+// ───────────────────────── 기준 데이터 ─────────────────────────
+
+function buildIndex(D) {
+  const today = C.todayStr();
+  const eqById = new Map(D.eq.map((e) => [e.id, e]));
+  const ptById = new Map();
+  const ptsByEq = new Map();
+  const inspByPt = new Map();
+  for (const r of D.insp) {
+    if (!inspByPt.has(r.pointId)) inspByPt.set(r.pointId, []);
+    inspByPt.get(r.pointId).push(r);
+  }
+  for (const a of inspByPt.values()) a.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+  const info = new Map();
+  const nos = new Set();
+  for (const p of D.pts) {
+    ptById.set(p.id, p);
+    nos.add(String(p.no).toLowerCase());
+    if (!ptsByEq.has(p.eqId)) ptsByEq.set(p.eqId, []);
+    ptsByEq.get(p.eqId).push(p);
+    info.set(p.id, C.analyze(p, eqById.get(p.eqId), D.policy, inspByPt.get(p.id), today));
+  }
+  for (const a of ptsByEq.values()) a.sort((x, y) => String(x.no).localeCompare(String(y.no), 'ko', { numeric: true }));
+  const eqList = D.eq.map((e) => {
+    const pts = ptsByEq.get(e.id) || [];
+    const due = pts.filter((p) => { const n = info.get(p.id).next; return n && n <= today; }).length;
+    return { e, n: pts.length, due, key: `${e.tag} ${e.name}`.toLowerCase() };
+  });
+  return { today, eqById, ptById, ptsByEq, inspByPt, info, nos, eqList };
+}
+
+function setBase(D, meta) {
+  S.D = D;
+  S.meta = meta;
+  S.idx = buildIndex(D);
+}
+
+const isStale = () => {
+  const t = new Date(S.meta?.exportedAt).getTime();
+  return Number.isFinite(t) && Date.now() - t > STALE_DAYS * 86400000;
+};
+const unexported = () => S.queue.filter((i) => !i.exportedAt);
+
+async function openBaseFile(file) {
+  if (!file) return;
+  let parsed;
+  try {
+    parsed = parseBase(await file.text());
+  } catch (e) {
+    return toast(e.message);
+  }
+  const n = unexported().length;
+  if (S.D && n && !confirm(`아직 내보내지 않은 입력이 ${n}건 있습니다.\n기준 데이터를 바꿔도 입력은 남지만, 새 기준 데이터에 없는 설비·포인트는 수정할 수 없습니다.\n바꿀까요?`)) return;
+  const meta = { exportedAt: parsed.meta.exportedAt, dataVersion: parsed.meta.dataVersion };
+  try {
+    await db.setKV('base', { D: parsed.D, meta });
+  } catch (e) {
+    return toast('기기에 보관하지 못했습니다: ' + e.message);
+  }
+  setBase(parsed.D, meta);
+  const sk = parsed.meta.skipped;
+  const skipped = sk.eq + sk.pts + sk.history;
+  toast(`설비 ${parsed.D.eq.length}기 · 포인트 ${parsed.D.pts.length}개 불러옴${skipped ? ` (형식 오류 ${skipped}건 제외)` : ''}`);
+  closeEditor();
+  go('#/');
+}
+
+async function reloadQueue() {
+  S.queue = (await db.allQueue()).sort((a, b) => String(a.label).localeCompare(String(b.label), 'ko', { numeric: true }));
+  renderBar();
+}
+
+// ───────────────────────── 라우팅 ─────────────────────────
+
+function parseHash() {
+  const h = location.hash;
+  if (h.startsWith('#/eq/')) return { view: 'eq', id: decodeURIComponent(h.slice(5)) };
+  if (h === '#/export') return { view: 'export' };
+  return { view: 'list' };
+}
+
+let suppressHash = false;
+window.addEventListener('hashchange', () => {
+  if (suppressHash) { suppressHash = false; return; }
+  const next = parseHash();
+  if (S.view === 'eq' && S.dirty && !(next.view === 'eq' && next.id === S.ed?.eqId)) {
+    if (!confirm('저장하지 않은 입력이 있습니다. 저장하지 않고 나갈까요?')) {
+      suppressHash = true;
+      location.hash = '#/eq/' + encodeURIComponent(S.ed.eqId);
+      return;
+    }
+  }
+  route();
+});
+window.addEventListener('beforeunload', (e) => {
+  if (S.view === 'eq' && S.dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+function go(hash) {
+  if (location.hash === hash || (hash === '#/' && !location.hash)) route();
+  else location.hash = hash;
+}
+
+function route() {
+  const r = parseHash();
+  if (S.view === 'eq' && !(r.view === 'eq' && r.id === S.ed?.eqId)) closeEditor();
+  S.view = r.view;
+  renderHeader();
+  if (r.view === 'export') return renderExport();
+  if (!S.D) return renderWelcome();
+  if (r.view === 'eq') return openEditor(r.id);
+  renderList();
+}
+
+// ───────────────────────── 공통 ─────────────────────────
+
+function renderHeader() {
+  $('#net').textContent = S.meta ? `기준 v${S.meta.dataVersion ?? '-'}` : '기준 없음';
+  $('#net').className = 'net ' + (S.meta && !isStale() ? 'on' : 'off');
+}
+
+function renderBar() {
+  const n = unexported().length;
+  $('#qcount').innerHTML = `저장 ${S.queue.length}건${n ? ` · <span class="hl">안 내보냄 ${n}</span>` : ''}`;
+}
+
+const baseFileInput = (label, cls = 'btn pri') =>
+  `<label class="${cls}">${label}<input type="file" accept=".json,application/json" data-file="base" hidden></label>`;
+
+function renderWelcome() {
+  app().innerHTML = `<div class="card empty">
+    <h2>기준 데이터가 없습니다</h2>
+    <p class="muted">포탈 담당자에게 받은 기준 데이터 파일<br>(<code>eims-field-base_YYYY-MM-DD.json</code>)을 여세요.<br>
+    한 번 열면 기기에 보관되어 네트워크 없이 쓸 수 있습니다.</p>
+    ${baseFileInput('기준 데이터 열기')}
+  </div>`;
+}
+
+// ───────────────────────── 설비 목록 ─────────────────────────
+
+function renderList() {
+  window.scrollTo(0, 0);
+  app().innerHTML = `
+    ${isStale() ? `<div class="card warnbox">기준 데이터가 ${STALE_DAYS}일 넘게 지났습니다. 포탈 담당자에게 최신 기준 데이터를 받으세요.</div>` : ''}
+    <div class="search">
+      <input id="q" type="search" placeholder="설비번호·설비명 검색" value="${esc(S.q)}" autocomplete="off">
+      <div class="chips">
+        ${PLANTS.map((p) => `<button class="chip ${S.plant === p ? 'sel' : ''}" data-act="plant" data-v="${esc(p)}">${esc(p)}</button>`).join('')}
+        <label class="chip chk ${S.dueOnly ? 'sel' : ''}"><input type="checkbox" id="dueOnly" ${S.dueOnly ? 'checked' : ''}> 검사 도래만</label>
+      </div>
+    </div>
+    <div id="eqResults"></div>
+    <div class="foot muted">기준 데이터 ${esc(stamp(S.meta.exportedAt))} 기준 · v${esc(S.meta.dataVersion ?? '-')}
+      <div>${baseFileInput('다른 기준 데이터 열기', 'link')}</div></div>`;
+  renderResults();
+}
+
+function renderResults() {
+  const q = S.q.trim().toLowerCase();
+  const queued = new Set(S.queue.map((i) => i.eqId));
+  const arr = S.idx.eqList.filter((x) =>
+    (S.plant === '전체' || x.e.plant === S.plant) && (!S.dueOnly || x.due > 0) && (!q || x.key.includes(q)));
+  arr.sort((a, b) => (queued.has(b.e.id) - queued.has(a.e.id)) || (b.due - a.due)
+    || String(a.e.tag).localeCompare(String(b.e.tag), 'ko', { numeric: true }));
+  const shown = arr.slice(0, LIST_MAX);
+  $('#eqResults').innerHTML =
+    (arr.length > LIST_MAX ? `<p class="muted small">${arr.length}기 중 ${LIST_MAX}기 표시 — 검색어를 더 입력하세요</p>` : '')
+    + (shown.length ? shown.map(({ e, n, due }) => `
+      <button class="card eq" data-act="open" data-id="${esc(e.id)}">
+        <div class="eq-top"><b>${esc(e.tag)}</b>
+          ${queued.has(e.id) ? '<span class="badge acc">입력됨</span>' : ''}
+          ${due ? `<span class="badge warn">검사 도래 ${due}</span>` : ''}</div>
+        <div class="eq-name">${esc(e.name)}</div>
+        <div class="muted small">${[e.plant, e.type, e.grade ? e.grade + '등급' : '', `포인트 ${n}`].filter(Boolean).map(esc).join(' · ')}</div>
+      </button>`).join('') : '<div class="card empty muted">조건에 맞는 설비가 없습니다</div>');
+}
+
+// ───────────────────────── 설비 입력 ─────────────────────────
+
+function blankDraft(eqId) {
+  return { eqId, date: C.todayStr(), method: 'UT', vals: {}, newPts: [], text: '', photos: [], drawings: [], ids: {} };
+}
+
+function openEditor(eqId) {
+  const eq = S.idx.eqById.get(eqId);
+  if (!eq) { toast('기준 데이터에 없는 설비입니다. 저장된 입력은 내보낼 수 있습니다'); return go('#/export'); }
+  if (S.ed?.eqId !== eqId) {
+    closeEditor();
+    const item = S.queue.find((i) => i.eqId === eqId);
+    const d = item ? structuredClone(item.draft) : blankDraft(eqId);
+    for (const x of [...d.photos, ...d.drawings]) x.url = URL.createObjectURL(x.blob);
+    S.ed = { ...d, qid: item?.id || null, exportedAt: item?.exportedAt || '', adding: null };
+    S.dirty = false;
+  }
+  renderEditor();
+}
+
+function closeEditor() {
+  if (!S.ed) return;
+  for (const x of [...S.ed.photos, ...S.ed.drawings]) URL.revokeObjectURL(x.url);
+  S.ed = null;
+  S.dirty = false;
+}
+
+const curEq = () => S.idx.eqById.get(S.ed.eqId);
+const edPoints = () => [...(S.idx.ptsByEq.get(S.ed.eqId) || []), ...S.ed.newPts];
+const findPt = (pid) => S.idx.ptById.get(pid) || S.ed.newPts.find((x) => x.id === pid);
+const isNewPt = (id) => S.ed.newPts.some((p) => p.id === id);
+
+function renderEditor() {
+  window.scrollTo(0, 0);
+  const eq = curEq();
+  const ed = S.ed;
+  app().innerHTML = `
+    <div class="ed-head">
+      <button class="btn ghost" data-act="back">‹ 설비 목록</button>
+      ${ed.qid ? (ed.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(ed.exportedAt))}</span>` : '<span class="badge acc">저장됨</span>') : ''}
+    </div>
+    <div class="card">
+      <div class="eq-top"><b class="big">${esc(eq.tag)}</b></div>
+      <div class="eq-name">${esc(eq.name)}</div>
+      <div class="muted small">${[eq.plant, eq.process, eq.type, eq.grade ? eq.grade + '등급' : '', eq.material].filter(Boolean).map(esc).join(' · ')}</div>
+    </div>
+    ${ed.exportedAt ? '<div class="card warnbox small">이미 내보낸 입력입니다. 고친 뒤 다시 내보내면 같은 id로 나가므로, 포탈에 이미 가져온 항목은 바뀌지 않고 건너뜁니다. 고친 내용은 포탈 담당자에게 알려 주세요.</div>' : ''}
+
+    <section class="card">
+      <h2>① 도면 촬영 <span class="muted small" id="dwCount"></span></h2>
+      <p class="muted small">기존 도면은 포탈에서 확인하세요(기준 데이터 v1에는 도면이 없습니다).</p>
+      <div class="thumbs" id="drawings"></div>
+    </section>
+
+    <section class="card">
+      <h2>② 측정값</h2>
+      <div class="row2">
+        <label>측정일 <input type="date" id="mDate" value="${esc(ed.date)}" max="${esc(C.todayStr())}"></label>
+        <label>검사방법 <select id="mMethod">${METHODS.map((m) => `<option ${m === ed.method ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
+      </div>
+      <div id="ptList"></div>
+      <div id="addPt"></div>
+    </section>
+
+    <section class="card">
+      <h2>③ 육안점검 결과</h2>
+      <textarea id="vText" rows="5" maxlength="${LIMITS.text}" placeholder="점검 내용을 자유롭게 적으세요">${esc(ed.text)}</textarea>
+      <div class="muted small right" id="vCount"></div>
+    </section>
+
+    <section class="card">
+      <h2>④ 사진 <span class="muted small" id="phCount"></span></h2>
+      <div class="thumbs" id="photos"></div>
+    </section>
+
+    <button class="btn pri wide" data-act="save">저장</button>
+    ${ed.qid ? '<button class="btn danger wide" data-act="clearEq">이 설비 입력 지우기</button>' : ''}`;
+  renderDrawings();
+  renderPoints();
+  renderAddPt();
+  renderPhotos();
+  renderTextCount();
+}
+
+function renderDrawings() {
+  const n = S.ed.drawings.length;
+  $('#dwCount').textContent = `${n}/${LIMITS.drawings}`;
+  $('#drawings').innerHTML = S.ed.drawings.map((d, i) => `
+    <div class="thumb dw new"><button class="tap" data-act="view" data-k="drawings" data-i="${i}"><img src="${esc(d.url)}" alt=""></button>
+      <span class="cap">새 도면 · ${kb(d.blob.size)}</span>
+      <button class="x" data-act="delImg" data-k="drawings" data-i="${i}" aria-label="삭제">×</button></div>`).join('')
+    + (n >= LIMITS.drawings ? '' : `
+    <label class="thumb dw add">+ 도면 촬영/선택<input type="file" accept="image/*" capture="environment" data-file="drawings" hidden></label>`);
+}
+
+function pointRow(p) {
+  const fresh = isNewPt(p.id);
+  const a = fresh ? null : S.idx.info.get(p.id);
+  const last = a?.last;
+  const due = a?.next && a.next <= S.idx.today;
+  const v = S.ed.vals[p.id] || { value: '', nt: false };
+  const sub = [
+    last ? `최근 ${fmt2(last.value)}mm` : '측정 이력 없음',
+    last?.date, p.loc,
+    C.num(p.tmin) !== null ? `최소허용 ${p.tmin}` : '',
+    C.num(p.nom) !== null ? `공칭 ${p.nom}` : '',
+  ].filter(Boolean);
+  return `<div class="pt" data-pid="${esc(p.id)}">
+    <div class="pt-top">
+      <span class="dot ${C.rlLevel(a?.rl ?? null)}"></span><b>${esc(p.no)}</b>
+      <span class="muted small">${esc(p.kind)}</span>
+      ${due ? '<span class="badge warn">도래</span>' : ''}
+      ${fresh ? `<span class="badge acc">신규</span><button class="link" data-act="delPt" data-id="${esc(p.id)}">빼기</button>` : ''}
+    </div>
+    <div class="muted small">${sub.map(esc).join(' · ')}</div>
+    <div class="pt-in">
+      <input type="number" inputmode="decimal" step="0.01" min="0" class="val" data-pid="${esc(p.id)}"
+        value="${esc(v.nt ? '' : v.value)}" ${v.nt ? 'disabled' : ''} placeholder="두께"><span class="muted">mm</span>
+      <label class="nt"><input type="checkbox" data-nt="${esc(p.id)}" ${v.nt ? 'checked' : ''}> NT</label>
+      <span class="res" id="res-${esc(p.id)}"></span>
+    </div></div>`;
+}
+
+function renderPoints() {
+  const pts = edPoints();
+  $('#ptList').innerHTML = pts.length ? pts.map(pointRow).join('') : '<p class="muted small">측정포인트가 없습니다. 아래에서 추가하세요.</p>';
+  for (const p of pts) renderResult(p.id);
+}
+
+function previewOf(pid, value) {
+  return C.preview(findPt(pid), curEq(), S.D.policy, S.idx.inspByPt.get(pid) || [], S.ed.date, value, S.idx.today);
+}
+
+/** 입력 즉시 판정·잔여수명·차기검사일 */
+function renderResult(pid) {
+  const el = document.getElementById('res-' + pid);
+  if (!el) return;
+  const v = S.ed.vals[pid];
+  if (!v || v.nt) { el.innerHTML = v?.nt ? '<span class="badge none">Not Taken</span>' : ''; return; }
+  const n = C.num(v.value);
+  if (v.value === '' || n === null || n < 0) { el.innerHTML = v.value === '' ? '' : '<span class="badge bad">값 확인</span>'; return; }
+  const r = previewOf(pid, n);
+  el.innerHTML = `<span class="badge ${JUDGE_CLS[r.judge]}">${r.judge || '미판정'}</span>
+    ${r.rl !== null ? `<span class="small">잔여 ${r.rl >= 100 ? '100+' : Math.max(0, r.rl).toFixed(1)}년</span>` : ''}
+    ${r.next ? `<span class="small">차기 ${esc(r.next)}</span>` : ''}`;
+}
+
+function allNos() {
+  const s = new Set(S.idx.nos);
+  for (const p of S.ed.newPts) s.add(String(p.no).toLowerCase());
+  return s;
+}
+
+function renderAddPt() {
+  const a = S.ed.adding;
+  if (!a) { $('#addPt').innerHTML = '<button class="btn ghost wide" data-act="addPt">+ 측정포인트 추가</button>'; return; }
+  const kinds = C.kindsFor(curEq().type);
+  $('#addPt').innerHTML = `<div class="addform">
+    <div class="row2">
+      <label>종류 <select id="apKind">${kinds.map((k) => `<option ${k === a.kind ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>
+      <label>포인트번호 <input id="apNo" value="${esc(a.no)}" maxlength="${LIMITS.noLen}"></label>
+    </div>
+    <div class="row2">
+      <label>공칭두께(mm) <input id="apNom" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(a.nom)}"></label>
+      <label>최소허용두께(mm) <input id="apTmin" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(a.tmin)}"></label>
+    </div>
+    <label>위치 설명 <input id="apLoc" value="${esc(a.loc)}" maxlength="200"></label>
+    <div class="row2"><button class="btn ghost" data-act="apCancel">취소</button><button class="btn pri" data-act="apOk">추가</button></div>
+  </div>`;
+}
+
+function renderPhotos() {
+  const n = S.ed.photos.length;
+  $('#phCount').textContent = `${n}/${LIMITS.photos}`;
+  $('#photos').innerHTML = S.ed.photos.map((p, i) => `
+    <div class="thumb ph"><button class="tap" data-act="view" data-k="photos" data-i="${i}"><img src="${esc(p.url)}" alt=""></button>
+      <span class="cap">${kb(p.blob.size)}</span>
+      <button class="x" data-act="delImg" data-k="photos" data-i="${i}" aria-label="삭제">×</button></div>`).join('')
+    + (n >= LIMITS.photos ? '' : `<label class="thumb ph add">+ 사진<input type="file" accept="image/*" multiple data-file="photos" hidden></label>`);
+}
+
+function renderTextCount() {
+  $('#vCount').textContent = `${S.ed.text.length.toLocaleString()} / ${LIMITS.text.toLocaleString()}자`;
+}
+
+async function addFiles(kind, files) {
+  const max = kind === 'photos' ? LIMITS.photos : LIMITS.drawings;
+  const room = max - S.ed[kind].length;
+  const list = [...files].slice(0, Math.max(0, room));
+  if (files.length > list.length) toast(`최대 ${max}장까지입니다`);
+  const eqId = S.ed.eqId;
+  let fail = 0;
+  for (const [i, f] of list.entries()) {
+    toast(`압축 중… ${i + 1}/${list.length}`);
+    try {
+      const blob = await compressImage(f, kind === 'drawings' ? 'drawing' : 'photo');
+      if (S.ed?.eqId !== eqId) return; // 그 사이 화면을 떠남
+      const x = { blob, url: URL.createObjectURL(blob) };
+      if (kind === 'drawings') x.id = rid('fd');
+      S.ed[kind].push(x);
+      S.dirty = true;
+      kind === 'photos' ? renderPhotos() : renderDrawings();
+    } catch (e) {
+      fail++;
+      toast(`${f.name}: ${e.message}`);
+    }
+  }
+  if (list.length && !fail) toast(`${list.length}장 추가했습니다`);
+}
+
+function viewer(src, caption) {
+  const ov = document.createElement('div');
+  ov.className = 'viewer';
+  ov.innerHTML = `<img src="${esc(src)}" alt=""><div class="vcap">${esc(caption)} · 눌러서 닫기</div>`;
+  ov.addEventListener('click', () => ov.remove());
+  document.body.appendChild(ov);
+}
+
+function confirmAddPt() {
+  const kind = $('#apKind').value;
+  const no = $('#apNo').value.trim();
+  const nom = $('#apNom').value.trim();
+  const tmin = $('#apTmin').value.trim();
+  const loc = $('#apLoc').value.trim();
+  if (!no) return toast('포인트번호를 입력하세요');
+  if (no.length > LIMITS.noLen) return toast(`포인트번호는 ${LIMITS.noLen}자 이하`);
+  if (allNos().has(no.toLowerCase())) return toast('이미 있는 포인트번호입니다');
+  if (!C.kindsFor(curEq().type).includes(kind)) return toast('추가할 수 없는 종류입니다');
+  const dims = {};
+  for (const [k, raw, label] of [['nom', nom, '공칭두께'], ['tmin', tmin, '최소허용두께']]) {
+    if (raw === '') { dims[k] = null; continue; }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0 || n > LIMITS.maxDim) return toast(`${label}는 0~${LIMITS.maxDim}`);
+    dims[k] = n;
+  }
+  if (dims.nom !== null && dims.tmin !== null && dims.tmin > dims.nom) return toast('최소허용두께가 공칭두께보다 큽니다');
+  S.ed.newPts.push({ id: rid('fp'), eqId: S.ed.eqId, no, kind, nom: dims.nom, tmin: dims.tmin, loc });
+  S.ed.adding = null;
+  S.dirty = true;
+  renderPoints();
+  renderAddPt();
+}
+
+const VALUE_RE = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
+
+/** 입력값 정리·검증 → {err} 또는 {sub, draft} */
+function collect() {
+  const ed = S.ed;
+  if (!C.isDate(ed.date)) return { err: '측정일을 확인하세요' };
+  if (ed.date > C.todayStr()) return { err: '측정일은 미래일 수 없습니다' };
+  const valid = new Set(edPoints().map((p) => p.id));
+  const vals = {};
+  for (const [pid, v] of Object.entries(ed.vals)) {
+    if (!valid.has(pid)) continue;
+    const p = findPt(pid);
+    if (v.nt) { vals[pid] = { value: '', nt: true, judge: '', no: p.no }; continue; }
+    const s = String(v.value ?? '').trim();
+    if (s === '') continue;
+    if (!VALUE_RE.test(s)) return { err: `${p.no}: 측정값은 0 이상, 소수 2자리까지의 숫자여야 합니다` };
+    if (Number(s) > LIMITS.maxValue) return { err: `${p.no}: 측정값이 너무 큽니다` };
+    // 판정·포인트번호를 저장 시점에 고정(기준 데이터를 바꿔도 내보낼 수 있게)
+    vals[pid] = { value: s, nt: false, judge: previewOf(pid, Number(s)).judge, no: p.no };
+  }
+  const text = ed.text.trim() ? ed.text : '';
+  const nVals = Object.keys(vals).length;
+  if (!ed.drawings.length && !ed.newPts.length && !nVals && !text && !ed.photos.length) {
+    return { err: '입력한 것이 없습니다' };
+  }
+  // id는 처음 저장할 때 만들고 계속 같은 값을 쓴다(6-3)
+  const ids = { ...ed.ids };
+  if ((text || ed.photos.length) && !ids.visit) ids.visit = rid('fv');
+  for (const pid of Object.keys(vals)) ids['r' + pid] ||= rid('fr');
+  const sub = [
+    ed.drawings.length && `도면 ${ed.drawings.length}`,
+    ed.newPts.length && `새 포인트 ${ed.newPts.length}`,
+    nVals && `측정 ${nVals}`,
+    text && '육안점검',
+    ed.photos.length && `사진 ${ed.photos.length}`].filter(Boolean).join(' · ');
+  return {
+    sub,
+    draft: {
+      eqId: ed.eqId, date: ed.date, method: ed.method, vals, text,
+      newPts: ed.newPts.map((p) => ({ ...p })),
+      photos: ed.photos.map(({ blob }) => ({ blob })),
+      drawings: ed.drawings.map(({ id, blob }) => ({ id, blob })),
+      ids,
+    },
+  };
+}
+
+async function saveDraft() {
+  const r = collect();
+  if (r.err) return toast(r.err);
+  const existing = S.queue.find((i) => i.eqId === S.ed.eqId);
+  const item = {
+    id: existing?.id || S.ed.qid || rid('q'), eqId: S.ed.eqId, label: curEq().tag, sub: r.sub,
+    savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 내보냄'
+    base: { dataVersion: S.meta.dataVersion, exportedAt: S.meta.exportedAt },
+    draft: r.draft,
+  };
+  try {
+    await db.putQueue(item);
+  } catch (e) {
+    return toast('기기에 저장하지 못했습니다: ' + e.message);
+  }
+  await reloadQueue();
+  S.dirty = false;
+  toast('저장했습니다');
+  go('#/');
+}
+
+async function clearItem(id) {
+  const item = S.queue.find((i) => i.id === id);
+  if (!item) return;
+  const warn = item.exportedAt ? '' : '\n아직 내보내지 않은 입력입니다!';
+  if (!confirm(`${item.label} 입력을 지울까요? 되돌릴 수 없습니다.${warn}`)) return;
+  await db.delQueue(id);
+  S.sel.delete(id);
+  S.exports = [];
+  await reloadQueue();
+  if (S.view === 'eq') { S.dirty = false; go('#/'); } else renderExport();
+  toast('지웠습니다');
+}
+
+// ───────────────────────── 내보내기 ─────────────────────────
+
+function renderExport() {
+  window.scrollTo(0, 0);
+  const canShare = !!navigator.canShare;
+  app().innerHTML = `
+    <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">저장된 입력 · 내보내기</h2></div>
+    <div class="card">
+      <label>현장 점검자 이름(선택, 파일에 들어감 · 사번 금지)
+        <input id="inspector" maxlength="${LIMITS.inspector}" value="${esc(S.inspector)}" placeholder="예: 홍길동"></label>
+      <div class="muted small" style="margin-top:6px">${S.meta
+        ? `기준 데이터 ${esc(stamp(S.meta.exportedAt))} · v${esc(S.meta.dataVersion ?? '-')}${isStale() ? ' · <span class="err">오래됨</span>' : ''}`
+        : '기준 데이터 없음'}</div>
+    </div>
+    ${S.queue.length ? `
+      <div class="selbar">
+        <label class="nt"><input type="checkbox" id="selAll" ${S.sel.size === S.queue.length ? 'checked' : ''}> 전체 선택</label>
+        <span class="muted small">${S.sel.size}건 선택</span>
+      </div>
+      ${S.queue.map((i) => `
+      <div class="card qrow">
+        <input type="checkbox" class="qsel" data-id="${esc(i.id)}" ${S.sel.has(i.id) ? 'checked' : ''} aria-label="선택">
+        <button class="tap qmain" data-act="open" data-id="${esc(i.eqId)}">
+          <b>${esc(i.label)}</b>
+          ${i.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(i.exportedAt))}</span>` : '<span class="badge acc">안 내보냄</span>'}
+          <div class="muted small">${esc(i.draft.date)} · ${esc(i.sub)}</div>
+        </button>
+        <button class="btn ghost" data-act="delQ" data-id="${esc(i.id)}">입력 지우기</button>
+      </div>`).join('')}
+      <div class="row2">
+        <button class="btn" data-act="exportSel" ${S.sel.size && !S.busy ? '' : 'disabled'}>선택 내보내기</button>
+        <button class="btn pri" data-act="exportAll" ${S.busy ? 'disabled' : ''}>전체 내보내기</button>
+      </div>
+      <div id="exportOut"></div>
+      <p class="muted small">내보낸 입력은 자동으로 지우지 않습니다. 포탈 담당자가 가져온 것을 확인한 뒤 [입력 지우기]로 정리하세요.
+        같은 입력을 다시 내보내도 같은 id라 포탈에 중복으로 들어가지 않습니다.${canShare ? '' : '<br>이 브라우저는 공유하기를 지원하지 않아 내려받기만 됩니다.'}</p>`
+    : '<div class="card empty muted">저장된 입력이 없습니다</div>'}`;
+  renderExportOut();
+}
+
+function renderExportOut() {
+  const el = $('#exportOut');
+  if (!el || !S.exports.length) return;
+  const canShareFiles = (f) => {
+    try { return !!navigator.canShare?.({ files: [new File([f.blob], f.name, { type: 'application/zip' })] }); } catch { return false; }
+  };
+  el.innerHTML = `<div class="card outbox"><h2>만든 파일 ${S.exports.length}개</h2>
+    ${S.exports.map((f, i) => `<div class="outrow">
+      <div><b class="small">${esc(f.name)}</b><div class="muted small">설비 ${f.eqCount}기 · ${(f.blob.size / 1048576).toFixed(1)}MB
+        ${f.oversize ? ' · <span class="err">한 설비가 25MB를 넘어 나눌 수 없음</span>' : ''}${f.done ? ' · <span class="okc">전달함</span>' : ''}</div></div>
+      <div class="outbtns">
+        ${canShareFiles(f) ? `<button class="btn" data-act="share" data-i="${i}">공유</button>` : ''}
+        <button class="btn pri" data-act="download" data-i="${i}">내려받기</button>
+      </div></div>`).join('')}
+    <p class="muted small">메신저·메일로 포탈 담당자에게 보내세요.</p></div>`;
+}
+
+async function doExport(items) {
+  if (!items.length || S.busy) return;
+  const n = (S.inspector || '').trim();
+  if (/\d{6,}/.test(n)) return toast('점검자 칸에는 사번이 아닌 이름만 넣으세요');
+  S.busy = true;
+  S.exports = []; // 이전 결과를 남겨 두면 옛 파일을 보낼 수 있음
+  renderExport();
+  toast('파일 만드는 중…');
+  try {
+    S.exports = await buildExports(items, { inspector: n, app: APP });
+  } catch (e) {
+    toast('파일을 만들지 못했습니다: ' + e.message);
+  } finally {
+    S.busy = false;
+  }
+  renderExport();
+  $('#exportOut')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/** 내려받기·공유를 했으면 그 파일의 설비들을 '내보냄'으로 */
+async function markExported(f) {
+  f.done = true;
+  const at = C.isoLocal();
+  for (const id of f.itemIds) {
+    const it = S.queue.find((x) => x.id === id);
+    if (it && !it.exportedAt) {
+      it.exportedAt = at;
+      await db.putQueue(it).catch(() => {});
+    }
+  }
+  await reloadQueue();
+  renderExport();
+}
+
+function download(f) {
+  const url = URL.createObjectURL(f.blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = f.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  markExported(f);
+}
+
+async function share(f) {
+  const file = new File([f.blob], f.name, { type: 'application/zip' });
+  try {
+    await navigator.share({ files: [file], title: f.name });
+    markExported(f);
+  } catch (e) {
+    if (e.name !== 'AbortError') toast('공유하지 못했습니다. 내려받기를 쓰세요');
+  }
+}
+
+// ───────────────────────── 이벤트 ─────────────────────────
+
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('[data-act]');
+  if (!t) return;
+  const { act, id, i, k, v } = t.dataset;
+  switch (act) {
+    case 'plant': S.plant = v; return renderList();
+    case 'open': return go('#/eq/' + encodeURIComponent(id));
+    case 'back': return go('#/');
+    case 'export': return go('#/export');
+    case 'delQ': return clearItem(id);
+    case 'clearEq': return clearItem(S.ed.qid);
+    case 'save': return saveDraft();
+    case 'exportAll': return doExport(S.queue);
+    case 'exportSel': return doExport(S.queue.filter((x) => S.sel.has(x.id)));
+    case 'download': return download(S.exports[Number(i)]);
+    case 'share': return share(S.exports[Number(i)]);
+    case 'view': return viewer(S.ed[k][Number(i)].url, k === 'photos' ? '사진' : '새 도면');
+    case 'delImg': {
+      const [x] = S.ed[k].splice(Number(i), 1);
+      if (x) URL.revokeObjectURL(x.url);
+      S.dirty = true;
+      return k === 'photos' ? renderPhotos() : renderDrawings();
+    }
+    case 'addPt': {
+      const kind = C.kindsFor(curEq().type)[0];
+      S.ed.adding = { kind, no: C.suggestNo(curEq().tag, kind, allNos()), autoNo: true, nom: '', tmin: '', loc: '' };
+      renderAddPt();
+      return $('#apKind').focus();
+    }
+    case 'apCancel': S.ed.adding = null; return renderAddPt();
+    case 'apOk': return confirmAddPt();
+    case 'delPt': {
+      S.ed.newPts = S.ed.newPts.filter((p) => p.id !== id);
+      delete S.ed.vals[id];
+      delete S.ed.ids['r' + id];
+      S.dirty = true;
+      return renderPoints();
+    }
+  }
+});
+
+document.addEventListener('input', (e) => {
+  const t = e.target;
+  if (t.id === 'q') { S.q = t.value; return renderResults(); }
+  if (t.id === 'inspector') { S.inspector = t.value; db.setKV('inspector', t.value).catch(() => {}); return; }
+  if (!S.ed) return;
+  if (t.classList.contains('val')) {
+    const pid = t.dataset.pid;
+    S.ed.vals[pid] = { value: t.validity.badInput ? 'NaN' : t.value, nt: false };
+    S.dirty = true;
+    return renderResult(pid);
+  }
+  if (t.id === 'vText') { S.ed.text = t.value; S.dirty = true; return renderTextCount(); }
+  if (t.id === 'apNo' && S.ed.adding) { S.ed.adding.no = t.value; S.ed.adding.autoNo = false; return; }
+  if (['apNom', 'apTmin', 'apLoc'].includes(t.id) && S.ed.adding) {
+    S.ed.adding[{ apNom: 'nom', apTmin: 'tmin', apLoc: 'loc' }[t.id]] = t.value;
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.dataset.file === 'base') { openBaseFile(t.files[0]); t.value = ''; return; }
+  if (t.id === 'dueOnly') { S.dueOnly = t.checked; return renderList(); }
+  if (t.id === 'selAll') { S.sel = t.checked ? new Set(S.queue.map((x) => x.id)) : new Set(); return renderExport(); }
+  if (t.classList.contains('qsel')) { t.checked ? S.sel.add(t.dataset.id) : S.sel.delete(t.dataset.id); return renderExport(); }
+  if (!S.ed) return;
+  if (t.dataset.file) { addFiles(t.dataset.file, t.files); t.value = ''; return; }
+  if (t.dataset.nt) {
+    const pid = t.dataset.nt;
+    const inp = document.querySelector(`.val[data-pid="${CSS.escape(pid)}"]`);
+    S.ed.vals[pid] = { value: t.checked ? '' : inp.value, nt: t.checked };
+    inp.disabled = t.checked;
+    if (t.checked) inp.value = '';
+    S.dirty = true;
+    return renderResult(pid);
+  }
+  if (t.id === 'mDate') {
+    if (t.value > C.todayStr()) { toast('측정일은 미래일 수 없습니다'); t.value = S.ed.date; return; }
+    S.ed.date = t.value;
+    S.dirty = true;
+    for (const pid of Object.keys(S.ed.vals)) renderResult(pid);
+    return;
+  }
+  if (t.id === 'mMethod') { S.ed.method = t.value; S.dirty = true; return; }
+  if (t.id === 'apKind' && S.ed.adding) {
+    S.ed.adding.kind = t.value;
+    if (S.ed.adding.autoNo) {
+      S.ed.adding.no = C.suggestNo(curEq().tag, t.value, allNos());
+      $('#apNo').value = S.ed.adding.no;
+    }
+  }
+});
+
+// ───────────────────────── 시작 ─────────────────────────
+
+async function boot() {
+  try {
+    const [base, insp] = await Promise.all([db.getKV('base'), db.getKV('inspector'), reloadQueue()]);
+    if (base?.D) setBase(base.D, base.meta);
+    S.inspector = insp || '';
+  } catch (e) {
+    toast('기기 저장소를 열 수 없습니다: ' + e.message);
+  }
+  renderBar();
+  route();
+  // 저장 공간이 꽉 차도 브라우저가 임의로 지우지 않게 요청
+  navigator.storage?.persist?.().catch(() => {});
+}
+
+boot();
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+}
