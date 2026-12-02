@@ -73,3 +73,35 @@ test('기준 데이터 읽기: 형식 확인·개수', () => {
   assert.throws(() => parseBase('{"format":"x","version":1}'), /지원하지 않는/);
   assert.throws(() => parseBase('not json'), /JSON/);
 });
+
+test('포탈 전체 문서(state)도 열 수 있다: 공장·공정 계산, PTA2 숨김', async () => {
+  const { stateToBase } = await import('../src/base.js');
+  const state = {
+    version: 512,
+    data: {
+      policy: { rlFactor: 0.5, cycle: {} },
+      eq: [
+        { id: 'e1', tag: '502-V-201', name: 'Drum', type: '압력용기', grade: 'A', unit: 'TA1', material: 'CS', drawings: [{ src: 'data:image/png;base64,AAAA' }], visits: [{ by: '123456' }] },
+        { id: 'e2', tag: 'C-101', name: 'Hidden', type: '타워', grade: 'B', unit: '', material: 'SS' },
+        { id: 'e3', tag: 'W-301', name: 'Tank', type: '기타', grade: 'C', unit: '', material: 'CS' },
+      ],
+      pts: [
+        { id: 'p1', eqId: 'e1', no: '502V201-S-01', kind: 'Shell', tmin: 9.5, nom: 14, cycle: null, loc: '상부', access: 'Ground', baseDate: null, size: '2"' },
+        { id: 'p2', eqId: 'e2', no: 'C101-S-01', kind: 'Shell', tmin: 5, nom: 8 },
+      ],
+      insp: [
+        { id: 'r1', pointId: 'p1', date: '2022-05-12', value: 13.2, notTaken: false, judge: '합격', method: 'UT', source: '정기', photos: [3] },
+        { id: 'r2', pointId: 'p2', date: '2022-05-12', value: 7, notTaken: false },
+      ],
+    },
+  };
+  const { D, meta } = parseBase(JSON.stringify(state));
+  assert.equal(meta.fromPortal, true);
+  assert.equal(meta.dataVersion, 512);
+  assert.deepEqual(D.eq.map((e) => [e.tag, e.plant, e.process]), [['502-V-201', '1공장', 'TA1'], ['W-301', '3공장', 'OSBL3']]);
+  assert.equal(D.pts.length, 1);
+  assert.equal(D.insp.length, 1);
+  // 사번·사진 등 개인정보·대용량 필드는 남기지 않는다
+  const b = JSON.stringify(stateToBase(state));
+  assert.ok(!b.includes('123456') && !b.includes('base64'));
+});

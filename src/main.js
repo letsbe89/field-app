@@ -26,6 +26,7 @@ const S = {
   sel: new Set(),   // 내보내기 화면에서 고른 항목
   exports: [],      // 만든 ZIP [{name, blob, itemIds, eqCount, oversize, done}]
   busy: false,
+  pendingBase: null, // 사이트에 새 기준 데이터가 있지만 안 내보낸 입력 때문에 보류
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -74,6 +75,31 @@ const isStale = () => {
 };
 const unexported = () => S.queue.filter((i) => !i.exportedAt);
 
+// 사이트에 함께 올린 기준 데이터. 이 파일을 바꿔 올리면 앱을 열 때 최신으로 바뀐다.
+const SITE_BASE_URL = './data/eims-field-base.json';
+
+/** 기준 데이터를 기기에 보관하고 화면에 반영 */
+async function applyBase(parsed, how = '') {
+  const meta = { exportedAt: parsed.meta.exportedAt, dataVersion: parsed.meta.dataVersion, fromPortal: parsed.meta.fromPortal };
+  try {
+    await db.setKV('base', { D: parsed.D, meta });
+  } catch (e) {
+    toast('기기에 보관하지 못했습니다: ' + e.message);
+    return false;
+  }
+  setBase(parsed.D, meta);
+  S.pendingBase = null;
+  const sk = parsed.meta.skipped;
+  const skipped = sk.eq + sk.pts + sk.history;
+  toast(`${how}설비 ${parsed.D.eq.length}기 · 포인트 ${parsed.D.pts.length}개 불러옴${skipped ? ` (형식 오류 ${skipped}건 제외)` : ''}`);
+  return true;
+}
+
+const confirmReplace = () => {
+  const n = unexported().length;
+  return !S.D || !n || confirm(`아직 내보내지 않은 입력이 ${n}건 있습니다.\n기준 데이터를 바꿔도 입력은 남지만, 새 기준 데이터에 없는 설비·포인트는 수정할 수 없습니다.\n바꿀까요?`);
+};
+
 async function openBaseFile(file) {
   if (!file) return;
   let parsed;
@@ -82,20 +108,38 @@ async function openBaseFile(file) {
   } catch (e) {
     return toast(e.message);
   }
-  const n = unexported().length;
-  if (S.D && n && !confirm(`아직 내보내지 않은 입력이 ${n}건 있습니다.\n기준 데이터를 바꿔도 입력은 남지만, 새 기준 데이터에 없는 설비·포인트는 수정할 수 없습니다.\n바꿀까요?`)) return;
-  const meta = { exportedAt: parsed.meta.exportedAt, dataVersion: parsed.meta.dataVersion };
+  if (!confirmReplace()) return;
+  if (await applyBase(parsed)) { closeEditor(); go('#/'); }
+}
+
+/** a가 b보다 새 기준 데이터인가 (내보낸 시각, 같으면 버전) */
+function isNewerMeta(a, b) {
+  if (!b) return true;
+  const ta = new Date(a.exportedAt).getTime();
+  const tb = new Date(b.exportedAt).getTime();
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta > tb;
+  return Number(a.dataVersion) > Number(b.dataVersion);
+}
+
+/** 사이트의 기준 데이터를 확인. 오프라인이거나 없으면 조용히 넘어간다 */
+async function checkSiteBase() {
+  let parsed;
   try {
-    await db.setKV('base', { D: parsed.D, meta });
-  } catch (e) {
-    return toast('기기에 보관하지 못했습니다: ' + e.message);
+    const res = await fetch(SITE_BASE_URL, { cache: 'no-store' });
+    if (!res.ok) return;
+    parsed = parseBase(await res.text());
+  } catch {
+    return;
   }
-  setBase(parsed.D, meta);
-  const sk = parsed.meta.skipped;
-  const skipped = sk.eq + sk.pts + sk.history;
-  toast(`설비 ${parsed.D.eq.length}기 · 포인트 ${parsed.D.pts.length}개 불러옴${skipped ? ` (형식 오류 ${skipped}건 제외)` : ''}`);
-  closeEditor();
-  go('#/');
+  if (S.D && !isNewerMeta(parsed.meta, S.meta)) return;
+  if (S.D && unexported().length) {
+    // 입력 중인 내용이 있으면 자동으로 바꾸지 않고 안내만
+    S.pendingBase = parsed;
+    if (S.view === 'list') renderList();
+    return;
+  }
+  const first = !S.D;
+  if (await applyBase(parsed, first ? '' : '최신 기준 데이터로 바꿈 · ') && S.view !== 'eq') route();
 }
 
 async function reloadQueue() {
@@ -174,7 +218,9 @@ function renderWelcome() {
 function renderList() {
   window.scrollTo(0, 0);
   app().innerHTML = `
-    ${isStale() ? `<div class="card warnbox">기준 데이터가 ${STALE_DAYS}일 넘게 지났습니다. 포탈 담당자에게 최신 기준 데이터를 받으세요.</div>` : ''}
+    ${S.pendingBase ? `<div class="card warnbox">새 기준 데이터가 있습니다(${esc(stamp(S.pendingBase.meta.exportedAt))} · v${esc(S.pendingBase.meta.dataVersion ?? '-')}).
+      아직 내보내지 않은 입력이 있어 자동으로 바꾸지 않았습니다. <button class="link" data-act="applyPending">지금 바꾸기</button></div>` : ''}
+    ${isStale() && !S.pendingBase ? `<div class="card warnbox">기준 데이터가 ${STALE_DAYS}일 넘게 지났습니다. 포탈 담당자에게 최신 기준 데이터를 받으세요.</div>` : ''}
     <div class="search">
       <input id="q" type="search" placeholder="설비번호·설비명 검색" value="${esc(S.q)}" autocomplete="off">
       <div class="chips">
@@ -183,7 +229,7 @@ function renderList() {
       </div>
     </div>
     <div id="eqResults"></div>
-    <div class="foot muted">기준 데이터 ${esc(stamp(S.meta.exportedAt))} 기준 · v${esc(S.meta.dataVersion ?? '-')}
+    <div class="foot muted">${S.meta.fromPortal ? '포탈 문서 ' : '기준 데이터 '}${esc(stamp(S.meta.exportedAt))} ${S.meta.fromPortal ? '열람' : '기준'} · v${esc(S.meta.dataVersion ?? '-')}
       <div>${baseFileInput('다른 기준 데이터 열기', 'link')}</div></div>`;
   renderResults();
 }
@@ -653,6 +699,9 @@ document.addEventListener('click', async (e) => {
   const { act, id, i, k, v } = t.dataset;
   switch (act) {
     case 'plant': S.plant = v; return renderList();
+    case 'applyPending':
+      if (S.pendingBase && confirmReplace() && await applyBase(S.pendingBase, '최신 기준 데이터로 바꿈 · ')) route();
+      return;
     case 'open': return go('#/eq/' + encodeURIComponent(id));
     case 'back': return go('#/');
     case 'export': return go('#/export');
@@ -751,7 +800,15 @@ async function boot() {
     toast('기기 저장소를 열 수 없습니다: ' + e.message);
   }
   renderBar();
-  route();
+  if (!S.D) {
+    // 처음 열면 사이트에 올려 둔 기준 데이터를 자동으로 받는다
+    app().innerHTML = '<div class="card empty muted">기준 데이터 받는 중…</div>';
+    await checkSiteBase();
+    route();
+  } else {
+    route();
+    checkSiteBase(); // 더 새 파일이 올라와 있으면 바꿈
+  }
   // 저장 공간이 꽉 차도 브라우저가 임의로 지우지 않게 요청
   navigator.storage?.persist?.().catch(() => {});
 }
