@@ -1,3 +1,4 @@
+# GitHub에 올릴 때마다 시험 → 빌드 → GitHub Pages에 배포
 name: Deploy to GitHub Pages
 
 on:
@@ -26,6 +27,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      # 시험용 기준 데이터를 함께 올림 (휴대폰에서 받아서 열어 보기용)
       - run: mkdir -p dist/samples && cp samples/eims-field-base_sample.json dist/samples/
       - uses: actions/upload-pages-artifact@v3
         with:
