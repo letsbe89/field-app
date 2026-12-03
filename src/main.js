@@ -7,6 +7,7 @@ import { parseBase } from './base.js';
 import { buildExports, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
 import { uploadZip, isUploadUrl } from './upload.js';
 import * as R from './records.js';
+import { buildReportModel, drawReport, makePdf } from './report.js';
 import { compressImage } from './image.js';
 
 const LIST_MAX = 60;
@@ -183,6 +184,7 @@ function parseHash() {
   const h = location.hash;
   if (h.startsWith('#/eq/')) return { view: 'eq', id: decodeURIComponent(h.slice(5)) };
   if (h === '#/export') return { view: 'export' };
+  if (h.startsWith('#/report/')) return { view: 'report', id: decodeURIComponent(h.slice(9)) };
   return { view: 'list' };
 }
 
@@ -215,6 +217,7 @@ function route() {
   S.view = r.view;
   renderHeader();
   if (r.view === 'export') return renderExport();
+  if (r.view === 'report') return renderReport(r.id);
   if (!S.D) return renderWelcome();
   if (r.view === 'eq') return openEditor(r.id);
   renderList();
@@ -330,6 +333,7 @@ function renderEditor() {
   app().innerHTML = `
     <div class="ed-head">
       <button class="btn ghost" data-act="back">‹ 설비 목록</button>
+      ${S.queue.some((i) => i.eqId === ed.eqId) ? `<button class="btn" data-act="report" data-id="${esc(ed.eqId)}">레포트</button>` : ''}
       ${ed.qid ? (ed.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(ed.exportedAt))}</span>` : '<span class="badge acc">저장됨</span>') : ''}
     </div>
     <div class="card">
@@ -589,7 +593,7 @@ async function saveDraft() {
     id: existing?.id || S.ed.qid || rid('q'), eqId: S.ed.eqId, label: curEq().tag, sub: r.sub,
     savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 내보냄'
     base: { dataVersion: S.meta.dataVersion, exportedAt: S.meta.exportedAt },
-    draft: r.draft, rev: existing?.rev || 0,
+    draft: r.draft, rev: existing?.rev || 0, inspector: (S.inspector || '').trim(),
   };
   touch(item);
   try {
@@ -649,6 +653,7 @@ function renderExport() {
           ${i.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(i.exportedAt))}</span>` : '<span class="badge acc">안 내보냄</span>'}
           <div class="muted small">${esc(i.draft.date)} · ${esc(i.sub)}</div>
         </button>
+        <button class="btn" data-act="report" data-id="${esc(i.eqId)}">레포트</button>
         <button class="btn ghost" data-act="delQ" data-id="${esc(i.id)}">입력 지우기</button>
       </div>`).join('')}
       <div class="row2">
@@ -777,6 +782,79 @@ async function share(f) {
   }
 }
 
+// ───────────────────────── 레포트 (배관 두께 측정 결과) ─────────────────────────
+
+let reportRun = 0;
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+const canvasBlob = (c, type, q) => new Promise((res, rej) =>
+  c.toBlob((b) => (b ? res(b) : rej(new Error('그림을 만들지 못했습니다'))), type, q));
+
+async function shareReport() {
+  const r = S.report;
+  if (!r) return;
+  const file = new File([r.pdf], `${r.base}.pdf`, { type: 'application/pdf' });
+  try {
+    await navigator.share({ files: [file], title: r.base });
+  } catch (e) {
+    if (e.name !== 'AbortError') toast('공유하지 못했습니다. PDF 저장을 쓰세요');
+  }
+}
+
+/** 저장된 입력 한 건으로 레포트를 만든다. 사진이 기기에 없으면 서버에서 받는다 */
+async function renderReport(eqId) {
+  const run = ++reportRun;
+  window.scrollTo(0, 0);
+  const item = S.queue.find((i) => i.eqId === eqId);
+  if (!item) {
+    app().innerHTML = '<div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button></div><div class="card empty muted">저장된 입력이 없습니다</div>';
+    return;
+  }
+  app().innerHTML = '<div class="card empty muted">레포트 만드는 중…</div>';
+  try {
+    await ensureBlobs(item);
+    const eq = S.idx.eqById.get(eqId);
+    const model = buildReportModel({ item, eq, ptsOfEq: S.idx.ptsByEq.get(eqId) || [], ptById: S.idx.ptById });
+    model.issuedAt = C.isoLocal().slice(0, 16).replace('T', ' ');
+    const dw = item.draft.drawings.find((x) => x.blob);
+    const img = dw ? await createImageBitmap(dw.blob) : null;
+    const canvas = drawReport(model, img);
+    const png = await canvasBlob(canvas, 'image/png');
+    const jpg = await canvasBlob(canvas, 'image/jpeg', 0.92);
+    const pdf = new Blob([makePdf(new Uint8Array(await jpg.arrayBuffer()), canvas.width, canvas.height)], { type: 'application/pdf' });
+    if (run !== reportRun) return;
+    if (S.report?.url) URL.revokeObjectURL(S.report.url);
+    // 파일 이름은 영문·숫자만 쓴다(일부 휴대폰 브라우저가 한글 이름을 바꿔 버림)
+    const safeTag = model.tag.replace(/[^0-9A-Za-z_-]/g, '_') || 'eq';
+    S.report = { eqId, base: `thickness_${safeTag}_${model.date}`, png, pdf, url: URL.createObjectURL(png) };
+  } catch (e) {
+    if (run !== reportRun) return;
+    app().innerHTML = `<div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button></div>
+      <div class="card empty"><p class="err">레포트를 만들지 못했습니다: ${esc(e.message)}</p>
+      <p class="muted small">사진이 있으면 인터넷에 연결된 상태에서 다시 여세요.</p></div>`;
+    return;
+  }
+  app().innerHTML = `
+    <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">레포트</h2></div>
+    <div class="card"><img src="${S.report.url}" alt="레포트 미리보기" style="width:100%;height:auto;display:block;border-radius:6px"></div>
+    <div class="row2">
+      <button class="btn pri" data-act="repSave" data-k="pdf">PDF 저장</button>
+      <button class="btn" data-act="repSave" data-k="png">사진(PNG) 저장</button>
+    </div>
+    ${navigator.canShare ? '<div class="row2"><button class="btn" data-act="repShare">공유</button></div>' : ''}
+    <p class="muted small">레포트는 저장된 입력으로 만들어집니다. 판정과 계산은 앱 기준(calc.js)과 같습니다. 기준 데이터에 최소요구두께가 없는 설비는 "미판정"으로 나옵니다.</p>`;
+}
+
 // ───────────────────────── 이벤트 ─────────────────────────
 
 document.addEventListener('click', async (e) => {
@@ -785,6 +863,9 @@ document.addEventListener('click', async (e) => {
   const { act, id, i, k, v } = t.dataset;
   switch (act) {
     case 'enter': return enterWith($('#entryIn')?.value.trim() ?? '');
+    case 'report': return go('#/report/' + encodeURIComponent(id));
+    case 'repSave': return saveBlob(S.report[k], `${S.report.base}.${k === 'pdf' ? 'pdf' : 'png'}`);
+    case 'repShare': return shareReport();
     case 'plant': S.plant = v; return renderList();
     case 'applyPending':
       if (S.pendingBase && confirmReplace() && await applyBase(S.pendingBase, '최신 기준 데이터로 바꿈 · ')) route();
