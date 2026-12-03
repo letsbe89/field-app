@@ -23,6 +23,7 @@ const S = {
   q: '',
   plant: '전체',
   dueOnly: false,
+  doneOnly: false,  // 입력이 된(검사완료) 설비만
   ed: null,
   dirty: false,
   sel: new Set(),   // 내보내기 화면에서 고른 항목
@@ -257,6 +258,7 @@ function renderList() {
       <div class="chips">
         ${PLANTS.map((p) => `<button class="chip ${S.plant === p ? 'sel' : ''}" data-act="plant" data-v="${esc(p)}">${esc(p)}</button>`).join('')}
         <label class="chip chk ${S.dueOnly ? 'sel' : ''}"><input type="checkbox" id="dueOnly" ${S.dueOnly ? 'checked' : ''}> 검사 도래만</label>
+        <label class="chip chk ${S.doneOnly ? 'sel' : ''}"><input type="checkbox" id="doneOnly" ${S.doneOnly ? 'checked' : ''}> 검사완료만</label>
       </div>
     </div>
     <div id="eqResults"></div>
@@ -269,7 +271,8 @@ function renderResults() {
   const q = S.q.trim().toLowerCase();
   const queued = new Set(S.queue.map((i) => i.eqId));
   const arr = S.idx.eqList.filter((x) =>
-    (S.plant === '전체' || x.e.plant === S.plant) && (!S.dueOnly || x.due > 0) && (!q || x.key.includes(q)));
+    (S.plant === '전체' || x.e.plant === S.plant) && (!S.dueOnly || x.due > 0)
+    && (!S.doneOnly || queued.has(x.e.id)) && (!q || x.key.includes(q)));
   arr.sort((a, b) => (queued.has(b.e.id) - queued.has(a.e.id)) || (b.due - a.due)
     || String(a.e.tag).localeCompare(String(b.e.tag), 'ko', { numeric: true }));
   const shown = arr.slice(0, LIST_MAX);
@@ -845,6 +848,7 @@ document.addEventListener('change', (e) => {
   const t = e.target;
   if (t.dataset.file === 'base') { openBaseFile(t.files[0]); t.value = ''; return; }
   if (t.id === 'dueOnly') { S.dueOnly = t.checked; return renderList(); }
+  if (t.id === 'doneOnly') { S.doneOnly = t.checked; return renderList(); }
   if (t.id === 'selAll') { S.sel = t.checked ? new Set(S.queue.map((x) => x.id)) : new Set(); return renderExport(); }
   if (t.classList.contains('qsel')) { t.checked ? S.sel.add(t.dataset.id) : S.sel.delete(t.dataset.id); return renderExport(); }
   if (!S.ed) return;
