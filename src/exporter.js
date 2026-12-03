@@ -3,6 +3,7 @@ import { makeZip } from './zip.js';
 import { isoLocal } from './calc.js';
 
 export const ZIP_LIMIT = 25 * 1000 * 1000; // 25MB (메일 첨부 한도 고려)
+export const UPLOAD_LIMIT = 15 * 1000 * 1000; // 드라이브 업로드는 한 번에 15MB까지(base64로 약 20MB)
 const pad2 = (n) => String(n).padStart(2, '0');
 
 /** 저장된 설비 입력 하나 → manifest batch + ZIP에 넣을 파일 */
@@ -47,7 +48,7 @@ function stampName(d) {
  * 25MB를 넘으면 설비 단위로 나눈다(한 설비는 한 파일).
  * @returns [{name, blob, itemIds, eqCount, oversize}]
  */
-export async function buildExports(items, { inspector = '', app = '', now = new Date() } = {}) {
+export async function buildExports(items, { inspector = '', app = '', now = new Date(), limit = ZIP_LIMIT } = {}) {
   const groups = new Map();
   for (const it of items) {
     const key = `${it.base?.dataVersion ?? ''}|${it.base?.exportedAt ?? ''}`;
@@ -59,7 +60,7 @@ export async function buildExports(items, { inspector = '', app = '', now = new 
     let cur = null;
     for (const it of list) {
       const b = itemToBatch(it);
-      if (!cur || (cur.list.length && cur.size + b.size > ZIP_LIMIT)) {
+      if (!cur || (cur.list.length && cur.size + b.size > limit)) {
         cur = { base: it.base || {}, list: [], size: 2000 };
         buckets.push(cur);
       }
@@ -86,7 +87,7 @@ export async function buildExports(items, { inspector = '', app = '', now = new 
     const part = buckets.length > 1 ? `_${k + 1}of${buckets.length}` : '';
     out.push({
       name: `eims-field_${stampName(now)}_${n}eq${part}.zip`,
-      blob, itemIds: bk.list.map((x) => x.it.id), eqCount: n, oversize: blob.size > ZIP_LIMIT,
+      blob, itemIds: bk.list.map((x) => x.it.id), eqCount: n, oversize: blob.size > limit,
     });
   }
   return out;
