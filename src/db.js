@@ -32,4 +32,5 @@ export const getKV = (k) => run('kv', 'readonly', (s) => s.get(k));
 export const setKV = (k, v) => run('kv', 'readwrite', (s) => s.put(v, k));
 export const allQueue = () => run('queue', 'readonly', (s) => s.getAll());
 export const putQueue = (item) => run('queue', 'readwrite', (s) => s.put(item));
+export const getQueue = (id) => run('queue', 'readonly', (s) => s.get(id));
 export const delQueue = (id) => run('queue', 'readwrite', (s) => s.delete(id));

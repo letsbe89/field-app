@@ -6,6 +6,7 @@ import * as db from './db.js';
 import { parseBase } from './base.js';
 import { buildExports, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
 import { uploadZip, isUploadUrl } from './upload.js';
+import * as R from './records.js';
 import { compressImage } from './image.js';
 
 const LIST_MAX = 60;
@@ -30,6 +31,9 @@ const S = {
   uploadUrl: '',     // 구글 Apps Script 웹 앱 주소 (data/upload-config.json)
   uploadCode: '',    // 업로드 코드 (기기에 보관)
   pendingBase: null, // 사이트에 새 기준 데이터가 있지만 안 내보낸 입력 때문에 보류
+  entryCode: '',     // 입장 코드(서버가 확인한 값, 기기에 보관)
+  recordsUrl: '',    // 입력 서버 주소 (data/upload-config.json의 recordsUrl)
+  pendingDeletes: new Set(), // 이 기기에서 지웠지만 아직 서버에 반영하지 않은 설비 번호
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -150,12 +154,20 @@ async function loadUploadConfig() {
   try {
     const res = await fetch('./data/upload-config.json', { cache: 'no-store' });
     if (!res.ok) return;
-    const url = String((await res.json()).url || '').trim();
+    const j = await res.json();
+    const url = String(j.url || '').trim();
     const next = isUploadUrl(url) ? url : '';
-    if (next === S.uploadUrl) return;
-    S.uploadUrl = next;
-    await db.setKV('uploadUrl', next).catch(() => {});
-    if (S.view === 'export') renderExport();
+    const rec = String(j.recordsUrl || '').trim();
+    const nextRec = R.isRecordsUrl(rec) ? rec : '';
+    if (nextRec !== S.recordsUrl) {
+      S.recordsUrl = nextRec;
+      await db.setKV('recordsUrl', nextRec).catch(() => {});
+    }
+    if (next !== S.uploadUrl) {
+      S.uploadUrl = next;
+      await db.setKV('uploadUrl', next).catch(() => {});
+      if (S.view === 'export') renderExport();
+    }
   } catch { /* 오프라인이면 보관된 값 사용 */ }
 }
 
@@ -196,6 +208,7 @@ function go(hash) {
 }
 
 function route() {
+  if (!S.entryCode) { S.view = 'gate'; return renderGate(); }
   const r = parseHash();
   if (S.view === 'eq' && !(r.view === 'eq' && r.id === S.ed?.eqId)) closeEditor();
   S.view = r.view;
@@ -215,7 +228,8 @@ function renderHeader() {
 
 function renderBar() {
   const n = unexported().length;
-  $('#qcount').innerHTML = `저장 ${S.queue.length}건${n ? ` · <span class="hl">안 내보냄 ${n}</span>` : ''}`;
+  const w = S.queue.filter(R.isDirty).length + S.pendingDeletes.size;
+  $('#qcount').innerHTML = `저장 ${S.queue.length}건${n ? ` · <span class="hl">안 내보냄 ${n}</span>` : ''}${w ? ` · <span class="hl">서버 대기 ${w}</span>` : ''}`;
 }
 
 const baseFileInput = (label, cls = 'btn pri') =>
@@ -277,12 +291,15 @@ function blankDraft(eqId) {
   return { eqId, date: C.todayStr(), method: 'UT', vals: {}, newPts: [], text: '', photos: [], drawings: [], ids: {} };
 }
 
-function openEditor(eqId) {
+async function openEditor(eqId) {
   const eq = S.idx.eqById.get(eqId);
   if (!eq) { toast('기준 데이터에 없는 설비입니다. 저장된 입력은 내보낼 수 있습니다'); return go('#/export'); }
   if (S.ed?.eqId !== eqId) {
     closeEditor();
     const item = S.queue.find((i) => i.eqId === eqId);
+    if (item) {
+      try { await ensureBlobs(item); } catch (e) { toast('사진을 받지 못했습니다: ' + e.message); return go('#/'); }
+    }
     const d = item ? structuredClone(item.draft) : blankDraft(eqId);
     for (const x of [...d.photos, ...d.drawings]) x.url = URL.createObjectURL(x.blob);
     S.ed = { ...d, qid: item?.id || null, exportedAt: item?.exportedAt || '', adding: null };
@@ -554,8 +571,8 @@ function collect() {
     draft: {
       eqId: ed.eqId, date: ed.date, method: ed.method, vals, text,
       newPts: ed.newPts.map((p) => ({ ...p })),
-      photos: ed.photos.map(({ blob }) => ({ blob })),
-      drawings: ed.drawings.map(({ id, blob }) => ({ id, blob })),
+      photos: ed.photos.map(({ blob, key }) => ({ blob, key })),
+      drawings: ed.drawings.map(({ id, blob, key }) => ({ id, blob, key })),
       ids,
     },
   };
@@ -569,8 +586,9 @@ async function saveDraft() {
     id: existing?.id || S.ed.qid || rid('q'), eqId: S.ed.eqId, label: curEq().tag, sub: r.sub,
     savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 내보냄'
     base: { dataVersion: S.meta.dataVersion, exportedAt: S.meta.exportedAt },
-    draft: r.draft,
+    draft: r.draft, rev: existing?.rev || 0,
   };
+  touch(item);
   try {
     await db.putQueue(item);
   } catch (e) {
@@ -580,19 +598,23 @@ async function saveDraft() {
   S.dirty = false;
   toast('저장했습니다');
   go('#/');
+  syncNow();
 }
 
 async function clearItem(id) {
   const item = S.queue.find((i) => i.id === id);
   if (!item) return;
   const warn = item.exportedAt ? '' : '\n아직 내보내지 않은 입력입니다!';
-  if (!confirm(`${item.label} 입력을 지울까요? 되돌릴 수 없습니다.${warn}`)) return;
+  if (!confirm(`${item.label} 입력을 지울까요? 모든 사람의 화면에서도 지워지며 되돌릴 수 없습니다.${warn}`)) return;
   await db.delQueue(id);
+  S.pendingDeletes.add(item.eqId);
+  await persistPendingDeletes();
   S.sel.delete(id);
   S.exports = [];
   await reloadQueue();
   if (S.view === 'eq') { S.dirty = false; go('#/'); } else renderExport();
   toast('지웠습니다');
+  syncNow();
 }
 
 // ───────────────────────── 내보내기 ─────────────────────────
@@ -701,6 +723,7 @@ async function doExport(items) {
   renderExport();
   toast('파일 만드는 중…');
   try {
+    for (const it of items) await ensureBlobs(it);
     S.exports = await buildExports(items, { inspector: n, app: APP, limit: S.uploadUrl ? UPLOAD_LIMIT : ZIP_LIMIT });
   } catch (e) {
     toast('파일을 만들지 못했습니다: ' + e.message);
@@ -720,11 +743,13 @@ async function markExported(f) {
     const it = S.queue.find((x) => x.id === id);
     if (it && !it.exportedAt) {
       it.exportedAt = at;
+      touch(it);
       await db.putQueue(it).catch(() => {});
     }
   }
   await reloadQueue();
   if (S.view === 'export') renderExport();
+  syncNow();
 }
 
 function download(f) {
@@ -756,6 +781,7 @@ document.addEventListener('click', async (e) => {
   if (!t) return;
   const { act, id, i, k, v } = t.dataset;
   switch (act) {
+    case 'enter': return enterWith($('#entryIn')?.value.trim() ?? '');
     case 'plant': S.plant = v; return renderList();
     case 'applyPending':
       if (S.pendingBase && confirmReplace() && await applyBase(S.pendingBase, '최신 기준 데이터로 바꿈 · ')) route();
@@ -849,19 +875,132 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// ───────────────────────── 시작 ─────────────────────────
+// ───────────────────────── 입장 · 서버 동기화 ─────────────────────────
 
-async function boot() {
+/** 고친 입력은 '서버에 아직 안 보낸 것'으로 표시 */
+function touch(it) {
+  it.rev = (it.rev || 0) + 1;
+  it.dirty = true;
+  return it;
+}
+
+function renderGate(msg = '') {
+  S.view = 'gate';
+  app().innerHTML = `<div class="card gate">
+    <h2>현장 설비검사</h2>
+    <p class="muted">현장 담당자에게 받은 입장 코드를 입력하세요.</p>
+    <label>입장 코드<input id="entryIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <div class="row2" style="margin-top:8px"><button class="btn pri" data-act="enter">입장</button></div>
+    <p class="err" id="gateMsg">${esc(msg)}</p>
+  </div>`;
+}
+
+function setGateMsg(m) {
+  const el = $('#gateMsg');
+  if (el) el.textContent = m;
+  else toast(m);
+}
+
+async function enterWith(code) {
+  if (!code) return setGateMsg('입장 코드를 입력하세요');
+  if (!S.recordsUrl) await loadUploadConfig();
+  if (!S.recordsUrl) return setGateMsg('설정을 받지 못했습니다. 인터넷 연결을 확인하세요');
   try {
-    const [base, insp, upUrl, upCode] = await Promise.all([db.getKV('base'), db.getKV('inspector'), db.getKV('uploadUrl'), db.getKV('uploadCode'), reloadQueue()]);
-    if (base?.D) setBase(base.D, base.meta);
-    S.inspector = insp || '';
-    S.uploadUrl = isUploadUrl(upUrl) ? upUrl : '';
-    S.uploadCode = upCode || '';
+    await R.checkEntry(S.recordsUrl, code);
   } catch (e) {
-    toast('기기 저장소를 열 수 없습니다: ' + e.message);
+    return setGateMsg(e.offline ? '인터넷에 연결된 뒤 다시 입장하세요' : e.message);
   }
-  renderBar();
+  S.entryCode = code;
+  await db.setKV('entryCode', code).catch(() => {});
+  await startApp();
+}
+
+/** 서버가 입장 코드를 거절하면 다시 입장 화면으로 */
+async function leaveEntry(msg) {
+  S.entryCode = '';
+  await db.setKV('entryCode', '').catch(() => {});
+  renderGate(msg);
+}
+
+async function persistPendingDeletes() {
+  await db.setKV('pendingDeletes', [...S.pendingDeletes]).catch(() => {});
+}
+
+/** 사진·도면이 기기에 없으면 서버에서 받아 둔다 */
+async function ensureBlobs(it) {
+  const need = [...it.draft.photos, ...it.draft.drawings].filter((x) => x.key && !x.blob);
+  if (!need.length) return;
+  if (!S.entryCode || !S.recordsUrl) throw new Error('인터넷에 연결된 상태에서 열어 주세요');
+  for (const x of need) x.blob = await R.getImage(S.recordsUrl, S.entryCode, x.key);
+  await db.putQueue(it);
+}
+
+/** 한 건을 서버에 보낸다. 보내는 사이 고쳤으면 '아직 안 보낸 것'으로 남긴다 */
+async function pushItem(it) {
+  const { recordsUrl: url, entryCode: code } = S;
+  const rev = it.rev;
+  const same = async () => (await db.getQueue(it.id))?.rev === rev;
+  const imgs = [...it.draft.photos, ...it.draft.drawings].filter((x) => !x.key && x.blob);
+  for (const x of imgs) {
+    const key = R.newImageKey(it.eqId);
+    await R.putImage(url, code, key, x.blob);
+    x.key = key;
+  }
+  if (imgs.length && (await same())) await db.putQueue(it);
+  const updatedAt = await R.saveRecord(url, code, R.toRemote(it));
+  if (await same()) {
+    it.dirty = false;
+    it.serverUpdatedAt = updatedAt;
+    await db.putQueue(it);
+  }
+}
+
+async function doSync() {
+  if (!navigator.onLine) return;
+  const { recordsUrl: url, entryCode: code } = S;
+  try {
+    for (const eqId of [...S.pendingDeletes]) {
+      await R.deleteRecord(url, code, eqId);
+      S.pendingDeletes.delete(eqId);
+      await persistPendingDeletes();
+    }
+    for (const it of S.queue.filter(R.isDirty)) await pushItem(it);
+    await reloadQueue();
+    const remote = await R.listRecords(url, code);
+    const { put, remove } = R.mergeRemote(S.queue, remote, S.pendingDeletes);
+    for (const it of put) await db.putQueue(it);
+    for (const id of remove) await db.delQueue(id);
+    if (put.length || remove.length) await reloadQueue();
+    if (put.length || remove.length) {
+      if (S.view === 'list') renderResults();
+      else if (S.view === 'export') renderExport();
+    }
+  } catch (e) {
+    if (e.auth) return leaveEntry('입장 코드가 맞지 않습니다. 다시 입장하세요.');
+    if (!e.offline) toast('서버 동기화 실패: ' + e.message);
+  }
+}
+
+let syncRun = null;
+let syncAgain = false;
+/** 동기화를 돌린다. 도는 중에 요청이 오면 끝난 뒤 한 번 더 돈다 */
+function syncNow() {
+  if (!S.entryCode || !S.recordsUrl) return Promise.resolve();
+  if (syncRun) {
+    syncAgain = true;
+    return syncRun;
+  }
+  syncRun = (async () => {
+    do {
+      syncAgain = false;
+      await doSync();
+    } while (syncAgain);
+  })().finally(() => { syncRun = null; });
+  return syncRun;
+}
+
+async function startApp() {
+  await loadUploadConfig();
   if (!S.D) {
     // 처음 열면 사이트에 올려 둔 기준 데이터를 자동으로 받는다
     app().innerHTML = '<div class="card empty muted">기준 데이터 받는 중…</div>';
@@ -871,12 +1010,36 @@ async function boot() {
     route();
     checkSiteBase(); // 더 새 파일이 올라와 있으면 바꿈
   }
-  loadUploadConfig();
+  syncNow();
   // 저장 공간이 꽉 차도 브라우저가 임의로 지우지 않게 요청
   navigator.storage?.persist?.().catch(() => {});
 }
 
+// ───────────────────────── 시작 ─────────────────────────
+
+async function boot() {
+  try {
+    const [base, insp, upUrl, upCode, recUrl, entry, pend] = await Promise.all([
+      db.getKV('base'), db.getKV('inspector'), db.getKV('uploadUrl'), db.getKV('uploadCode'),
+      db.getKV('recordsUrl'), db.getKV('entryCode'), db.getKV('pendingDeletes'), reloadQueue(),
+    ]);
+    if (base?.D) setBase(base.D, base.meta);
+    S.inspector = insp || '';
+    S.uploadUrl = isUploadUrl(upUrl) ? upUrl : '';
+    S.uploadCode = upCode || '';
+    S.recordsUrl = R.isRecordsUrl(recUrl) ? recUrl : '';
+    S.entryCode = String(entry || '');
+    S.pendingDeletes = new Set(Array.isArray(pend) ? pend : []);
+  } catch (e) {
+    toast('기기 저장소를 열 수 없습니다: ' + e.message);
+  }
+  renderBar();
+  if (!S.entryCode) return renderGate();
+  return startApp();
+}
+
 boot();
+window.addEventListener('online', () => syncNow());
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
