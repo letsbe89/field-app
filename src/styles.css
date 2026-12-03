@@ -140,3 +140,7 @@ code { font-size: 12px; background: var(--input); padding: 1px 4px; border-radiu
   display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px;
   background: #18181b; color: #fff; border-radius: 10px; font-size: 14px; }
 .upd .btn { white-space: nowrap; }
+
+/* 점검자 필터 */
+.insp-f { display: flex; align-items: center; gap: 6px; margin: 6px 0 2px; }
+.insp-f select { font: inherit; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--input); color: inherit; }

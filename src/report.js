@@ -108,7 +108,7 @@ export function buildInspectionModel({ item, eq, ptsOfEq = [], ptById, policy, i
     title: '설비 검사 결과',
     tag: eq?.tag || item.label || '',
     date,
-    inspector: item.inspector || '',
+    inspector: String(item.inspector || '').trim() || '미지정',
     issuedAt: item.issuedAt || '',
     info,
     cards,

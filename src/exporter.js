@@ -33,7 +33,7 @@ export function itemToBatch(item) {
       }),
     });
   }
-  const batch = { eqId: item.eqId, eqTag: item.label, drawings, points, records, visits };
+  const batch = { eqId: item.eqId, eqTag: item.label, inspector: String(item.inspector || '').trim(), drawings, points, records, visits };
   const size = files.reduce((s, f) => s + (f.data.size ?? f.data.length) + 100 + f.name.length * 2, 0)
     + new TextEncoder().encode(JSON.stringify(batch)).length + 200;
   return { batch, files, size };

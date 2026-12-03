@@ -19,11 +19,11 @@ const S = {
   meta: null,       // {exportedAt, dataVersion}
   idx: null,
   queue: [],        // 설비 단위 저장 입력
-  inspector: '',
+  lastInspector: '', // 이 기기에서 마지막에 쓴 점검자 이름(새 입력의 기본값)
   view: 'list',
   q: '',
   plant: '전체',
-  dueOnly: false,
+  inspF: '전체',     // 점검자 필터: '전체' | 이름 | '미지정'
   doneOnly: false,  // 입력이 된(검사완료) 설비만
   ed: null,
   dirty: false,
@@ -250,6 +250,25 @@ function renderWelcome() {
 
 // ───────────────────────── 설비 목록 ─────────────────────────
 
+const inspName = (it) => String(it?.inspector || '').trim();
+const inspLabel = (it) => inspName(it) || '미지정';
+const matchInsp = (it, f) => f === '전체' || (f === '미지정' ? !inspName(it) : inspName(it) === f);
+const visibleQueue = () => S.queue.filter((i) => matchInsp(i, S.inspF));
+/** 저장된 입력에서 점검자 이름을 모아 드롭다운을 만든다 */
+function inspSelect() {
+  const names = [...new Set(S.queue.map(inspName).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko'));
+  const opts = ['전체', ...names, ...(S.queue.some((i) => !inspName(i)) ? ['미지정'] : [])];
+  if (!opts.includes(S.inspF)) S.inspF = '전체';
+  return `<label class="insp-f small">점검자 <select id="inspF">${opts.map((o) =>
+    `<option value="${esc(o)}" ${o === S.inspF ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+}
+
+/** 점검자 드롭다운만 다시 그린다(검색 입력 포커스는 그대로 둔다) */
+function refreshInspSelect() {
+  const el = document.querySelector('.insp-f');
+  if (el) el.outerHTML = inspSelect();
+}
+
 function renderList() {
   window.scrollTo(0, 0);
   app().innerHTML = `
@@ -260,10 +279,10 @@ function renderList() {
       <input id="q" type="search" placeholder="설비번호·설비명 검색" value="${esc(S.q)}" autocomplete="off">
       <div class="chips">
         ${PLANTS.map((p) => `<button class="chip ${S.plant === p ? 'sel' : ''}" data-act="plant" data-v="${esc(p)}">${esc(p)}</button>`).join('')}
-        <label class="chip chk ${S.dueOnly ? 'sel' : ''}"><input type="checkbox" id="dueOnly" ${S.dueOnly ? 'checked' : ''}> 검사 도래만</label>
         <label class="chip chk ${S.doneOnly ? 'sel' : ''}"><input type="checkbox" id="doneOnly" ${S.doneOnly ? 'checked' : ''}> 검사완료만</label>
       </div>
     </div>
+    ${inspSelect()}
     <div id="eqResults"></div>
     <div class="foot muted">${S.meta.fromPortal ? '포탈 문서 ' : '기준 데이터 '}${esc(stamp(S.meta.exportedAt))} ${S.meta.fromPortal ? '열람' : '기준'} · v${esc(S.meta.dataVersion ?? '-')}
       <div>${baseFileInput('다른 기준 데이터 열기', 'link')}</div></div>`;
@@ -272,23 +291,29 @@ function renderList() {
 
 function renderResults() {
   const q = S.q.trim().toLowerCase();
-  const queued = new Set(S.queue.map((i) => i.eqId));
+  const qm = new Map(S.queue.map((i) => [i.eqId, i]));
   const arr = S.idx.eqList.filter((x) =>
-    (S.plant === '전체' || x.e.plant === S.plant) && (!S.dueOnly || x.due > 0)
-    && (!S.doneOnly || queued.has(x.e.id)) && (!q || x.key.includes(q)));
-  arr.sort((a, b) => (queued.has(b.e.id) - queued.has(a.e.id)) || (b.due - a.due)
+    (S.plant === '전체' || x.e.plant === S.plant)
+    && (!S.doneOnly || qm.has(x.e.id))
+    && (S.inspF === '전체' || (qm.has(x.e.id) && matchInsp(qm.get(x.e.id), S.inspF)))
+    && (!q || x.key.includes(q)));
+  arr.sort((a, b) => (qm.has(b.e.id) - qm.has(a.e.id)) || (b.due - a.due)
     || String(a.e.tag).localeCompare(String(b.e.tag), 'ko', { numeric: true }));
   const shown = arr.slice(0, LIST_MAX);
   $('#eqResults').innerHTML =
     (arr.length > LIST_MAX ? `<p class="muted small">${arr.length}기 중 ${LIST_MAX}기 표시 — 검색어를 더 입력하세요</p>` : '')
-    + (shown.length ? shown.map(({ e, n, due }) => `
+    + (shown.length ? shown.map(({ e, n, due }) => {
+      const it = qm.get(e.id);
+      return `
       <button class="card eq" data-act="open" data-id="${esc(e.id)}">
         <div class="eq-top"><b>${esc(e.tag)}</b>
-          ${queued.has(e.id) ? '<span class="badge acc">입력됨</span>' : ''}
+          ${it ? '<span class="badge acc">입력됨</span>' : ''}
           ${due ? `<span class="badge warn">검사 도래 ${due}</span>` : ''}</div>
         <div class="eq-name">${esc(e.name)}</div>
         <div class="muted small">${[e.plant, e.type, e.grade ? e.grade + '등급' : '', `포인트 ${n}`].filter(Boolean).map(esc).join(' · ')}</div>
-      </button>`).join('') : '<div class="card empty muted">조건에 맞는 설비가 없습니다</div>');
+        ${it ? `<div class="muted small">점검자 ${esc(inspLabel(it))}</div>` : ''}
+      </button>`;
+    }).join('') : '<div class="card empty muted">조건에 맞는 설비가 없습니다</div>');
 }
 
 // ───────────────────────── 설비 입력 ─────────────────────────
@@ -308,7 +333,8 @@ async function openEditor(eqId) {
     }
     const d = item ? structuredClone(item.draft) : blankDraft(eqId);
     for (const x of [...d.photos, ...d.drawings]) x.url = URL.createObjectURL(x.blob);
-    S.ed = { ...d, qid: item?.id || null, exportedAt: item?.exportedAt || '', adding: null };
+    S.ed = { ...d, qid: item?.id || null, exportedAt: item?.exportedAt || '', adding: null,
+      inspector: item ? inspName(item) : (S.lastInspector || '') };
     S.dirty = false;
   }
   renderEditor();
@@ -340,6 +366,10 @@ function renderEditor() {
       <div class="eq-top"><b class="big">${esc(eq.tag)}</b></div>
       <div class="eq-name">${esc(eq.name)}</div>
       <div class="muted small">${[eq.plant, eq.process, eq.type, eq.grade ? eq.grade + '등급' : '', eq.material].filter(Boolean).map(esc).join(' · ')}</div>
+    </div>
+    <div class="card">
+      <label>점검자 <input id="edInspector" maxlength="${LIMITS.inspector}" value="${esc(ed.inspector || '')}" placeholder="예: 홍길동"></label>
+      <div class="muted small">이 입력을 한 사람의 이름입니다. 비워 두면 '미지정'으로 저장됩니다.</div>
     </div>
     ${ed.exportedAt ? '<div class="card warnbox small">이미 내보낸 입력입니다. 고친 뒤 다시 내보내면 같은 id로 나가므로, 포탈에 이미 가져온 항목은 바뀌지 않고 건너뜁니다. 고친 내용은 포탈 담당자에게 알려 주세요.</div>' : ''}
 
@@ -588,12 +618,14 @@ function collect() {
 async function saveDraft() {
   const r = collect();
   if (r.err) return toast(r.err);
+  const insp = (S.ed.inspector || '').trim().slice(0, LIMITS.inspector);
+  if (/\d{6,}/.test(insp)) return toast('점검자 칸에는 사번이 아닌 이름만 넣으세요');
   const existing = S.queue.find((i) => i.eqId === S.ed.eqId);
   const item = {
     id: existing?.id || S.ed.qid || rid('q'), eqId: S.ed.eqId, label: curEq().tag, sub: r.sub,
     savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 내보냄'
     base: { dataVersion: S.meta.dataVersion, exportedAt: S.meta.exportedAt },
-    draft: r.draft, rev: existing?.rev || 0, inspector: (S.inspector || '').trim(),
+    draft: r.draft, rev: existing?.rev || 0, inspector: insp,
   };
   touch(item);
   try {
@@ -602,6 +634,7 @@ async function saveDraft() {
     return toast('기기에 저장하지 못했습니다: ' + e.message);
   }
   await reloadQueue();
+  if (insp) { S.lastInspector = insp; db.setKV('lastInspector', insp).catch(() => {}); }
   S.dirty = false;
   toast('저장했습니다');
   go('#/');
@@ -629,11 +662,12 @@ async function clearItem(id) {
 function renderExport() {
   window.scrollTo(0, 0);
   const canShare = !!navigator.canShare;
+  const vq = visibleQueue();
   app().innerHTML = `
     <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">저장된 입력 · 내보내기</h2></div>
     <div class="card">
-      <label>현장 점검자 이름(선택, 파일에 들어감 · 사번 금지)
-        <input id="inspector" maxlength="${LIMITS.inspector}" value="${esc(S.inspector)}" placeholder="예: 홍길동"></label>
+      <p class="muted small" style="margin:0 0 6px">점검자는 입력마다 정합니다. 아래 목록에서 점검자별로 골라 내보낼 수 있습니다.</p>
+      ${inspSelect()}
       ${S.uploadUrl ? `<label style="margin-top:8px">업로드 코드(관리자에게 받은 코드, 한 번만 입력)
         <input id="uploadCode" value="${esc(S.uploadCode)}" autocomplete="off" autocapitalize="off" placeholder="업로드 코드"></label>` : ''}
       <div class="muted small" style="margin-top:6px">${S.meta
@@ -642,16 +676,16 @@ function renderExport() {
     </div>
     ${S.queue.length ? `
       <div class="selbar">
-        <label class="nt"><input type="checkbox" id="selAll" ${S.sel.size === S.queue.length ? 'checked' : ''}> 전체 선택</label>
+        <label class="nt"><input type="checkbox" id="selAll" ${vq.length && vq.every((x) => S.sel.has(x.id)) ? 'checked' : ''}> 전체 선택</label>
         <span class="muted small">${S.sel.size}건 선택</span>
       </div>
-      ${S.queue.map((i) => `
+      ${vq.map((i) => `
       <div class="card qrow">
         <input type="checkbox" class="qsel" data-id="${esc(i.id)}" ${S.sel.has(i.id) ? 'checked' : ''} aria-label="선택">
         <button class="tap qmain" data-act="open" data-id="${esc(i.eqId)}">
           <b>${esc(i.label)}</b>
           ${i.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(i.exportedAt))}</span>` : '<span class="badge acc">안 내보냄</span>'}
-          <div class="muted small">${esc(i.draft.date)} · ${esc(i.sub)}</div>
+          <div class="muted small">${esc(i.draft.date)} · 점검자 ${esc(inspLabel(i))} · ${esc(i.sub)}</div>
         </button>
         <button class="btn" data-act="report" data-id="${esc(i.eqId)}">레포트</button>
         <button class="btn ghost" data-act="delQ" data-id="${esc(i.id)}">입력 지우기</button>
@@ -693,13 +727,19 @@ function renderExportOut() {
     <p class="muted small">${S.uploadUrl ? '올리기가 안 되면 [공유]·[내려받기]로 담당자에게 직접 보내도 됩니다.' : '메신저·메일로 포탈 담당자에게 보내세요.'}</p></div>`;
 }
 
+/** 한 파일의 입력이 모두 같은 점검자면 그 이름, 섞였으면 '' */
+function commonInspector(ids) {
+  const names = new Set(ids.map((id) => inspName(S.queue.find((i) => i.id === id))));
+  return names.size === 1 ? [...names][0] : '';
+}
+
 /** 드라이브로 올리기. 성공하면 '내보냄' 처리 */
 async function uploadOne(f) {
   if (!S.uploadUrl || f.status === 'uploading' || f.status === 'uploaded') return true;
   f.status = 'uploading';
   renderExportOut();
   try {
-    await uploadZip(S.uploadUrl, { code: S.uploadCode.trim(), name: f.name, blob: f.blob, inspector: (S.inspector || '').trim(), count: f.eqCount });
+    await uploadZip(S.uploadUrl, { code: S.uploadCode.trim(), name: f.name, blob: f.blob, inspector: commonInspector(f.itemIds), count: f.eqCount });
     f.status = 'uploaded';
     await markExported(f);
     return true;
@@ -723,8 +763,6 @@ async function uploadAll() {
 
 async function doExport(items) {
   if (!items.length || S.busy) return;
-  const n = (S.inspector || '').trim();
-  if (/\d{6,}/.test(n)) return toast('점검자 칸에는 사번이 아닌 이름만 넣으세요');
   if (S.uploadUrl && !S.uploadCode.trim()) return toast('업로드 코드를 입력하세요');
   S.busy = true;
   S.exports = []; // 이전 결과를 남겨 두면 옛 파일을 보낼 수 있음
@@ -732,7 +770,7 @@ async function doExport(items) {
   toast('파일 만드는 중…');
   try {
     for (const it of items) await ensureBlobs(it);
-    S.exports = await buildExports(items, { inspector: n, app: APP, limit: S.uploadUrl ? UPLOAD_LIMIT : ZIP_LIMIT });
+    S.exports = await buildExports(items, { app: APP, limit: S.uploadUrl ? UPLOAD_LIMIT : ZIP_LIMIT });
   } catch (e) {
     toast('파일을 만들지 못했습니다: ' + e.message);
   } finally {
@@ -912,7 +950,7 @@ document.addEventListener('click', async (e) => {
 document.addEventListener('input', (e) => {
   const t = e.target;
   if (t.id === 'q') { S.q = t.value; return renderResults(); }
-  if (t.id === 'inspector') { S.inspector = t.value; db.setKV('inspector', t.value).catch(() => {}); return; }
+  if (t.id === 'edInspector') { if (S.ed) { S.ed.inspector = t.value; S.dirty = true; } return; }
   if (t.id === 'uploadCode') { S.uploadCode = t.value; db.setKV('uploadCode', t.value).catch(() => {}); return; }
   if (!S.ed) return;
   if (t.classList.contains('val')) {
@@ -931,9 +969,9 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const t = e.target;
   if (t.dataset.file === 'base') { openBaseFile(t.files[0]); t.value = ''; return; }
-  if (t.id === 'dueOnly') { S.dueOnly = t.checked; return renderList(); }
+  if (t.id === 'inspF') { S.inspF = t.value; return document.getElementById('eqResults') ? renderList() : renderExport(); }
   if (t.id === 'doneOnly') { S.doneOnly = t.checked; return renderList(); }
-  if (t.id === 'selAll') { S.sel = t.checked ? new Set(S.queue.map((x) => x.id)) : new Set(); return renderExport(); }
+  if (t.id === 'selAll') { for (const x of visibleQueue()) (t.checked ? S.sel.add(x.id) : S.sel.delete(x.id)); return renderExport(); }
   if (t.classList.contains('qsel')) { t.checked ? S.sel.add(t.dataset.id) : S.sel.delete(t.dataset.id); return renderExport(); }
   if (!S.ed) return;
   if (t.dataset.file) { addFiles(t.dataset.file, t.files); t.value = ''; return; }
@@ -1060,7 +1098,8 @@ async function doSync() {
     for (const id of remove) await db.delQueue(id);
     if (put.length || remove.length) await reloadQueue();
     if (put.length || remove.length) {
-      if (S.view === 'list') renderResults();
+      // 점검자 드롭다운도 새 이름이 생길 수 있으므로 먼저 갱신한다
+      if (S.view === 'list') { refreshInspSelect(); renderResults(); }
       else if (S.view === 'export') renderExport();
     }
   } catch (e) {
@@ -1107,12 +1146,12 @@ async function startApp() {
 
 async function boot() {
   try {
-    const [base, insp, upUrl, upCode, recUrl, entry, pend] = await Promise.all([
-      db.getKV('base'), db.getKV('inspector'), db.getKV('uploadUrl'), db.getKV('uploadCode'),
+    const [base, last, insp, upUrl, upCode, recUrl, entry, pend] = await Promise.all([
+      db.getKV('base'), db.getKV('lastInspector'), db.getKV('inspector'), db.getKV('uploadUrl'), db.getKV('uploadCode'),
       db.getKV('recordsUrl'), db.getKV('entryCode'), db.getKV('pendingDeletes'), reloadQueue(),
     ]);
     if (base?.D) setBase(base.D, base.meta);
-    S.inspector = insp || '';
+    S.lastInspector = last || insp || ''; // 예전 'inspector' 값은 기본값으로 이어 쓴다
     S.uploadUrl = isUploadUrl(upUrl) ? upUrl : '';
     S.uploadCode = upCode || '';
     S.recordsUrl = R.isRecordsUrl(recUrl) ? recUrl : '';
