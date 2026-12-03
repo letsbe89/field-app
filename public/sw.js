@@ -15,7 +15,12 @@ async function precache() {
   }));
 }
 
-self.addEventListener('install', (e) => e.waitUntil(precache().catch(() => {}).then(() => self.skipWaiting())));
+// 처음 설치(아직 제어 중인 옛 워커가 없을 때)만 바로 켜고, 업데이트는 앱의 '지금 적용' 버튼을 받은 뒤에 켠다
+self.addEventListener('install', (e) => e.waitUntil((async () => {
+  await precache().catch(() => {});
+  if (!self.registration.active) await self.skipWaiting();
+})()));
+self.addEventListener('message', (e) => { if (e.data === 'SKIP_WAITING') self.skipWaiting(); });
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
     for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
