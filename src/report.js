@@ -1,5 +1,6 @@
-// 배관 두께 측정 결과 레포트 — 계산(모델), 그리기(캔버스), PDF 감싸기
-// 판정은 저장할 때 calc.js로 정한 값(합격·관찰·불합격)을 그대로 쓴다.
+// 설비 검사 결과 레포트 — 계산(모델), 그리기(캔버스), PDF 감싸기
+// 계산은 calc.js 그대로(부식율·잔여수명·차기 검사일·판정). 값이 없는 항목은 숨긴다.
+import * as C from './calc.js';
 import { APP } from './config.js';
 
 export const JUDGE_VIEW = {
@@ -14,7 +15,8 @@ const num = (x) => {
   const n = Number(x);
   return Number.isFinite(n) ? n : null;
 };
-const fmt = (x, d = 2) => (x === null || x === undefined ? '-' : x.toFixed(d));
+const fmt = (x, d = 2) => (x === null || x === undefined ? '-' : Number(x).toFixed(d));
+const has = (v) => v !== null && v !== undefined && v !== '' && v !== '-';
 
 /** 판정 중 가장 나쁜 것. 모두 미판정이면 '' */
 export function worstJudge(list) {
@@ -24,72 +26,107 @@ export function worstJudge(list) {
 }
 
 /**
- * 저장된 입력 한 건 → 레포트 모델. 화면·그림에 쓰는 값만 담는다.
- * 기준 데이터에 없는 값(라인번호·구경·스케줄, 대부분의 최소요구두께)은 null/'-'로 둔다.
+ * 저장된 점검 한 건 → 레포트 모델.
+ * - 이전 측정·부식율·잔여수명·다음 검사일은 입력 전 이력과 이번 값을 calc.js preview로 계산
+ * - 판정은 저장할 때 정한 값을 그대로 쓴다
  */
-export function buildReportModel({ item, eq, ptsOfEq = [], ptById }) {
+export function buildInspectionModel({ item, eq, ptsOfEq = [], ptById, policy, inspByPt, today }) {
   const d = item.draft;
+  const date = d.date;
   const newPts = d.newPts || [];
   const find = (pid) => ptById.get(pid) || newPts.find((p) => p.id === pid) || null;
   const rows = [];
   for (const [pid, v] of Object.entries(d.vals || {})) {
     const p = find(pid);
+    if (!p) continue;
     const value = v.nt ? null : num(v.value);
     if (!v.nt && value === null) continue;
-    const nom = num(p?.nom);
-    const tmin = num(p?.tmin);
+    const hist = inspByPt?.get(pid) || [];
+    const before = hist.filter((r) => !r.notTaken && num(r.value) !== null && r.date < date);
+    const prev = before.length ? before[before.length - 1] : null;
+    let rate = null, rl = null, next = null;
+    if (value !== null && eq) {
+      const a = C.preview(p, eq, policy, hist, date, value, today);
+      rate = a.rate;
+      rl = a.rl;
+      next = a.next;
+    }
+    const tmin = num(p.tmin);
     rows.push({
-      no: v.no || p?.no || pid,
-      loc: p?.loc || '',
+      no: v.no || p.no || pid,
+      kind: p.kind || '',
+      prev: prev ? { value: num(prev.value), date: prev.date } : null,
       value,
       nt: !!v.nt,
-      nom,
+      rate,
+      rl,
       tmin,
-      rate: value !== null && nom ? ((nom - value) / nom) * 100 : null,
       margin: value !== null && tmin !== null ? value - tmin : null,
       judge: v.nt ? '' : (v.judge || ''),
+      next,
+      loc: p.loc || '',
     });
   }
   rows.sort((a, b) => String(a.no).localeCompare(String(b.no), 'ko', { numeric: true }));
   const measured = rows.filter((r) => r.value !== null);
-  const pick = (arr) => arr.find((x) => x !== null) ?? null;
-  const rates = measured.map((r) => r.rate).filter((x) => x !== null);
-  const margins = measured.map((r) => r.margin).filter((x) => x !== null);
-  const minRow = measured.length ? measured.reduce((a, b) => (b.value < a.value ? b : a)) : null;
+  const ntCount = rows.filter((r) => r.nt).length;
+  const total = ptsOfEq.length + newPts.length;
   const overall = worstJudge(measured.map((r) => r.judge));
-  const nom = pick(rows.map((r) => r.nom));
-  const tmin = pick(rows.map((r) => r.tmin));
+  const minRow = measured.length ? measured.reduce((a, b) => (b.value < a.value ? b : a)) : null;
+  const prevDates = rows.map((r) => r.prev?.date).filter(Boolean);
+  const nexts = rows.map((r) => r.next).filter(Boolean);
+  const cycle = eq ? C.pCycle(ptsOfEq[0] || {}, eq, policy) : null;
+  const visual = String(d.text || '').trim();
+  const photosN = (d.photos || []).length;
+
+  const info = [
+    ['설비번호', eq?.tag || item.label],
+    ['설비명', eq?.name],
+    ['공장 · 공정', [eq?.plant, eq?.process].filter(Boolean).join(' · ')],
+    ['설비 종류', eq?.type],
+    ['등급', eq?.grade],
+    ['재질', eq?.material],
+    ['검사 방법', d.method],
+    ['검사 주기', cycle !== null && cycle !== undefined ? `${cycle}개월` : null],
+    ['이전 검사일', prevDates.length ? prevDates.sort().at(-1) : null],
+    ['다음 검사 도래일', nexts.length ? nexts.sort()[0] : null],
+  ].filter(([, v]) => has(v));
+
+  const cards = [
+    { label: '측정 포인트', value: `${measured.length}/${total}점`,
+      sub: ntCount ? `측정 안 함 ${ntCount}점` : '', color: '#111' },
+    { label: '최소 측정 두께', value: minRow ? `${fmt(minRow.value)} mm` : '-',
+      sub: minRow ? `${minRow.no}${minRow.tmin !== null ? ` · 최소요구 ${fmt(minRow.tmin)}` : ''}` : '측정값 없음',
+      color: '#111', hl: true },
+    { label: '육안 점검', value: visual ? '기록 있음' : '-',
+      sub: visual ? `${visual.length}자` : '입력 없음', color: '#111' },
+    { label: '종합 판정', value: JUDGE_VIEW[overall].label,
+      sub: measured.length ? `측정 ${measured.length}점 기준` : '판정할 값 없음', color: JUDGE_VIEW[overall].color },
+  ];
+
   return {
-    title: '배관 두께 측정 결과',
+    title: '설비 검사 결과',
     tag: eq?.tag || item.label || '',
-    date: d.date,
+    date,
     inspector: item.inspector || '',
     issuedAt: item.issuedAt || '',
-    header: {
-      lineNo: '-',
-      location: [eq?.name, eq?.plant, eq?.process].filter(Boolean).join(' · ') || '-',
-      sizeSch: '-',
-      material: eq?.material || '-',
-      nom,
-      tmin,
-      points: `${measured.length}/${ptsOfEq.length + newPts.length}점`,
-      overall,
-    },
-    summary: {
-      minValue: minRow ? minRow.value : null,
-      minTmin: minRow ? minRow.tmin : tmin,
-      maxRate: rates.length ? Math.max(...rates) : null,
-      nomUsed: nom,
-      margin: margins.length ? Math.min(...margins) : null,
-      overall,
-      measuredCount: measured.length,
-    },
+    info,
+    cards,
     rows,
+    overall,
+    visual,
+    photosN,
+    criteria: [
+      '판정 기준(앱 계산 규칙): 양호 = 합격 · 주의 = 잔여수명 2~5년(관찰) · 교체 검토 = 최소요구두께 이하 또는 잔여수명 2년 미만 · 미판정 = 최소요구두께 기준 데이터 없음',
+      '부식율 = 이전 측정 대비 감소량 ÷ 경과 년수(단기·장기 중 큰 값) · 잔여수명 = (측정 − 최소요구두께) ÷ 부식율 · 다음 검사일 = 측정일 + (검사 주기와 잔여수명 × 0.5 중 짧은 기간)',
+    ],
   };
 }
 
 const FONT = '"Noto Sans KR","Malgun Gothic","Apple SD Gothic Neo","Noto Sans CJK KR","Noto Sans KR",sans-serif';
-const W = 800; // 논리 너비(px). 실제 그림은 2배로 그린다
+const W = 800; // 논리 너비(px). 실제 그림은 scale배로 그린다
+const PAD = 24;
+const INNER = W - PAD * 2;
 
 function wrapText(ctx, text, maxW) {
   const s = String(text ?? '');
@@ -97,6 +134,27 @@ function wrapText(ctx, text, maxW) {
   let t = s;
   while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
   return t + '…';
+}
+
+/** 긴 글을 줄 단위로 나눈다. maxLines를 넘으면 …로 끝낸다 */
+function wrapLines(ctx, text, maxW, maxLines) {
+  const out = [];
+  for (const para of String(text).split('\n')) {
+    let line = '';
+    for (const ch of para) {
+      if (ctx.measureText(line + ch).width > maxW) {
+        out.push(line);
+        line = ch;
+      } else line += ch;
+    }
+    out.push(line);
+  }
+  if (out.length > maxLines) {
+    const keep = out.slice(0, maxLines);
+    keep[maxLines - 1] = wrapText(ctx, keep[maxLines - 1] + '…', maxW);
+    return keep;
+  }
+  return out;
 }
 
 function rrect(ctx, x, y, w, h, r) {
@@ -109,211 +167,205 @@ function rrect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-/** 레포트 모델과 도면 사진(ImageBitmap 또는 null)으로 캔버스를 그린다 */
 const PHOTO_COLS = 3;
 const PHOTO_CELL_H = 170;
 const PHOTO_GAP = 12;
 
-/** 점검 사진 섹션 높이(사진이 없으면 0) */
-function photoSectionH(n) {
-  return n ? 40 + Math.ceil(n / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP) : 0;
-}
-
 /**
- * 레포트 캔버스를 그린다.
- * @param image 도면 사진 ImageBitmap|null (마커 없이 그대로 보여 줌)
- * @param photos 점검 사진 ImageBitmap[] (레포트 맨 아래 격자로 배치)
+ * 레포트 캔버스를 그린다. 아래로 차례로 쌓고, 끝난 높이만큼 잘라서 돌려준다.
+ * @param image 도면 사진 ImageBitmap|null (없으면 섹션 생략)
+ * @param photos 점검 사진 ImageBitmap[] (없으면 섹션 생략)
  */
 export function drawReport(m, image, photos = [], scale = 2) {
-  const pad = 24;
-  const inner = W - pad * 2;
-  const rowsH = Math.max(1, m.rows.length) * 28;
-  const tableEnd = 662 + rowsH;
-  const fy = tableEnd + 22; // 판정 기준 문구 시작 y
-  const H = fy + 40 + photoSectionH(photos.length) + 40;
-  const canvas = document.createElement('canvas');
-  canvas.width = W * scale;
-  canvas.height = H * scale;
-  const ctx = canvas.getContext('2d');
+  const big = document.createElement('canvas');
+  big.width = W * scale;
+  big.height = 4000 * scale;
+  const ctx = big.getContext('2d');
   ctx.scale(scale, scale);
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillRect(0, 0, W, 4000);
 
   // 상단 띠
   ctx.fillStyle = '#1f2430';
   ctx.fillRect(0, 0, W, 64);
   ctx.fillStyle = '#f5b301';
-  ctx.beginPath(); ctx.arc(pad + 6, 32, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(PAD + 6, 32, 6, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = '#ffffff';
   ctx.font = `700 22px ${FONT}`;
   ctx.textAlign = 'left';
-  ctx.fillText(m.title, pad + 22, 32);
+  ctx.fillText(m.title, PAD + 22, 32);
   ctx.font = `400 13px ${FONT}`;
   ctx.fillStyle = '#cfd3dc';
   ctx.textAlign = 'right';
-  ctx.fillText(`측정일 ${m.date} · 측정자 ${m.inspector || '-'}`, W - pad, 32);
+  ctx.fillText(`검사일 ${m.date}${m.inspector ? ` · 점검자 ${m.inspector}` : ''}`, W - PAD, 32);
 
-  // 기본 정보 4×2
-  const h = m.header;
-  const jv = JUDGE_VIEW[h.overall];
-  const cells = [
-    ['라인번호', h.lineNo, '#111'], ['설비 · 위치', `${m.tag}${h.location !== '-' ? ' · ' + h.location : ''}`, '#111'],
-    ['구경 · 스케줄', h.sizeSch, '#111'], ['재질', h.material, '#111'],
-    ['공칭두께', h.nom === null ? '-' : `${fmt(h.nom)} mm`, '#111'],
-    ['최소요구두께', h.tmin === null ? '-' : `${fmt(h.tmin)} mm`, '#111'],
-    ['측정포인트', h.points, '#111'], ['종합 판정', jv.label, jv.color],
-  ];
-  const cw = inner / 4;
-  cells.forEach(([label, value, color], i) => {
-    const x = pad + (i % 4) * cw;
-    const y = 80 + Math.floor(i / 4) * 58;
+  let y = 80;
+
+  // 기본 정보 (값이 있는 항목만, 4열)
+  const cw = INNER / 4;
+  m.info.forEach(([label, value], i) => {
+    const x = PAD + (i % 4) * cw;
+    const yy = y + Math.floor(i / 4) * 52;
     ctx.textAlign = 'left';
     ctx.fillStyle = '#6b7280';
     ctx.font = `400 12px ${FONT}`;
-    ctx.fillText(label, x, y + 16);
-    ctx.fillStyle = color;
+    ctx.fillText(label, x, yy + 14);
+    ctx.fillStyle = '#111';
     ctx.font = `700 15px ${FONT}`;
-    ctx.fillText(wrapText(ctx, value, cw - 16), x, y + 40);
+    ctx.fillText(wrapText(ctx, value, cw - 16), x, yy + 36);
   });
+  y += Math.ceil(m.info.length / 4) * 52 + 8;
   ctx.strokeStyle = '#e5e7eb';
-  ctx.beginPath(); ctx.moveTo(pad, 196); ctx.lineTo(W - pad, 196); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(PAD, y); ctx.lineTo(W - PAD, y); ctx.stroke();
+  y += 16;
 
-  // 도면 사진 (마커 없이 원본 그대로)
-  const iy = 212, ih = 300, ix = pad, iw = inner;
-  ctx.fillStyle = '#55566a';
-  ctx.fillRect(ix, iy, iw, ih);
+  // 도면 사진 (있을 때만, 마커 없이 원본 그대로)
   if (image) {
-    const s = Math.min(iw / image.width, ih / image.height);
+    const ih = 280;
+    ctx.fillStyle = '#e5e7eb';
+    ctx.fillRect(PAD, y, INNER, ih);
+    const s = Math.min(INNER / image.width, ih / image.height);
     const dw = image.width * s, dh = image.height * s;
-    ctx.drawImage(image, ix + (iw - dw) / 2, iy + (ih - dh) / 2, dw, dh);
-  } else {
-    ctx.fillStyle = '#d1d5db';
-    ctx.font = `400 14px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('도면 사진 없음', ix + iw / 2, iy + ih / 2);
+    ctx.drawImage(image, PAD + (INNER - dw) / 2, y + (ih - dh) / 2, dw, dh);
+    y += ih + 18;
   }
+
   // 요약 카드 4
-  const sy = 528, sh = 84, gap = 12, cardW = (inner - gap * 3) / 4;
-  const sm = m.summary;
-  const sub = (t) => t;
-  const cards = [
-    { label: '최소 측정 두께', value: sm.minValue === null ? '-' : `${fmt(sm.minValue)} mm`,
-      sub: sm.minTmin === null ? '최소요구두께 없음' : `최소요구 ${fmt(sm.minTmin)} mm`, color: '#111', hl: true },
-    { label: '최대 감육률', value: sm.maxRate === null ? '-' : `${sm.maxRate.toFixed(1)}%`,
-      sub: sm.nomUsed === null ? '공칭두께 없음' : `공칭 ${fmt(sm.nomUsed)} mm 기준`, color: '#111' },
-    { label: '여유 (t − t최소)', value: sm.margin === null ? '-' : `${sm.margin >= 0 ? '+' : ''}${fmt(sm.margin)} mm`,
-      sub: sm.margin === null ? '최소요구두께 없음' : '가장 얇은 포인트 기준', color: sm.margin !== null && sm.margin < 0 ? '#d93a3a' : '#111' },
-    { label: '종합 판정', value: JUDGE_VIEW[sm.overall].label, sub: `측정 ${sm.measuredCount}점`, color: JUDGE_VIEW[sm.overall].color },
-  ];
-  cards.forEach((c, i) => {
-    const x = pad + i * (cardW + gap);
+  const gap = 12;
+  const cardW = (INNER - gap * 3) / 4;
+  const sh = 84;
+  m.cards.forEach((c, i) => {
+    const x = PAD + i * (cardW + gap);
     ctx.fillStyle = c.hl ? '#fff7e0' : '#f8f9fb';
-    rrect(ctx, x, sy, cardW, sh, 8); ctx.fill();
+    rrect(ctx, x, y, cardW, sh, 8); ctx.fill();
     ctx.textAlign = 'left';
     ctx.fillStyle = '#6b7280';
     ctx.font = `400 12px ${FONT}`;
-    ctx.fillText(wrapText(ctx, c.label, cardW - 20), x + 12, sy + 18);
+    ctx.fillText(wrapText(ctx, c.label, cardW - 20), x + 12, y + 18);
     ctx.fillStyle = c.color;
-    ctx.font = `700 22px ${FONT}`;
-    ctx.fillText(wrapText(ctx, c.value, cardW - 20), x + 12, sy + 46);
+    ctx.font = `700 21px ${FONT}`;
+    ctx.fillText(wrapText(ctx, c.value, cardW - 20), x + 12, y + 46);
     ctx.fillStyle = '#6b7280';
     ctx.font = `400 11px ${FONT}`;
-    ctx.fillText(wrapText(ctx, sub(c.sub), cardW - 20), x + 12, sy + 68);
+    ctx.fillText(wrapText(ctx, c.sub, cardW - 20), x + 12, y + 68);
   });
+  y += sh + 22;
 
-  // 포인트별 표
-  const ty = 632;
-  const cols = [['#', 40], ['방향', 70], ['측정두께(mm)', 110], ['감육률', 90], ['여유(mm)', 100], ['판정', 120], ['메모', inner - 530]];
-  ctx.fillStyle = '#f1f2f5';
-  ctx.fillRect(pad, ty, inner, 30);
-  ctx.fillStyle = '#374151';
-  ctx.font = `700 12px ${FONT}`;
-  let cx0 = pad;
-  for (const [label, w] of cols) {
-    ctx.textAlign = 'center';
-    ctx.fillText(label, cx0 + w / 2, ty + 15);
-    cx0 += w;
-  }
-  let ry = ty + 30;
-  if (!m.rows.length) {
-    ctx.fillStyle = '#6b7280';
-    ctx.font = `400 13px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('측정값이 없습니다', W / 2, ry + 14);
-    ry += 28;
-  }
-  m.rows.forEach((r, i) => {
-    ctx.strokeStyle = '#e5e7eb';
-    ctx.beginPath(); ctx.moveTo(pad, ry + 28); ctx.lineTo(pad + inner, ry + 28); ctx.stroke();
-    const jvr = JUDGE_VIEW[r.judge];
-    const vals = [
-      String(i + 1), '-',
-      r.nt ? '미측정' : fmt(r.value),
-      r.rate === null ? '-' : `${r.rate.toFixed(1)}%`,
-      r.margin === null ? '-' : `${r.margin >= 0 ? '+' : ''}${fmt(r.margin)}`,
-      null,
-      [r.no, r.loc].filter(Boolean).join(' · '),
-    ];
-    cx0 = pad;
-    cols.forEach(([, w], c) => {
-      if (c === 5) {
-        ctx.fillStyle = jvr.color;
-        ctx.beginPath(); ctx.arc(cx0 + 18, ry + 14, 5, 0, Math.PI * 2); ctx.fill();
-        ctx.textAlign = 'left';
-        ctx.font = `700 13px ${FONT}`;
-        ctx.fillText(jvr.label, cx0 + 30, ry + 14);
-      } else if (c === 6) {
-        ctx.fillStyle = '#374151';
-        ctx.font = `400 12px ${FONT}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(wrapText(ctx, vals[c], w - 12), cx0 + 6, ry + 14);
-      } else {
-        ctx.fillStyle = c === 2 ? '#111' : '#374151';
-        ctx.font = `${c === 2 ? 700 : 400} 13px ${FONT}`;
-        ctx.textAlign = 'center';
-        ctx.fillText(vals[c], cx0 + w / 2, ry + 14);
-      }
-      cx0 += w;
-    });
-    ry += 28;
-  });
-
-  // 하단: 판정 기준, 점검 사진, 발행 시각
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#6b7280';
-  ctx.font = `400 11px ${FONT}`;
-  const notes = [
-    '판정 기준(앱 계산 규칙): 양호 = 합격 · 주의 = 잔여수명 2~5년(관찰) · 교체 검토 = 최소요구두께 이하 또는 잔여수명 2년 미만',
-    '감육률 = (공칭두께 − 측정두께) ÷ 공칭두께 × 100 · 여유 = 측정두께 − 최소요구두께 · 기준 데이터에 값이 없으면 판정하지 않고 "미판정"',
-  ];
-  notes.forEach((t, i) => ctx.fillText(wrapText(ctx, t, inner), pad, fy + i * 16));
-
-  let end = fy + 40;
-  if (photos.length) {
-    const sy = fy + 40;
+  // 포인트별 측정 결과 (값이 하나라도 있는 열만)
+  if (m.rows.length) {
     ctx.fillStyle = '#1f2430';
     ctx.font = `700 14px ${FONT}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`점검 사진 (${photos.length}장)`, pad, sy + 10);
-    const cellW = (inner - PHOTO_GAP * (PHOTO_COLS - 1)) / PHOTO_COLS;
-    photos.forEach((img, i) => {
-      const x = pad + (i % PHOTO_COLS) * (cellW + PHOTO_GAP);
-      const y = sy + 28 + Math.floor(i / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP);
-      ctx.fillStyle = '#f1f2f5';
-      ctx.fillRect(x, y, cellW, PHOTO_CELL_H);
-      const k = Math.min(cellW / img.width, PHOTO_CELL_H / img.height);
-      const dw = img.width * k, dh = img.height * k;
-      ctx.drawImage(img, x + (cellW - dw) / 2, y + (PHOTO_CELL_H - dh) / 2, dw, dh);
-    });
-    end = sy + photoSectionH(photos.length);
+    ctx.fillText('두께 측정 결과', PAD, y + 8);
+    y += 26;
+    const any = (k) => m.rows.some((r) => r[k] !== null && r[k] !== undefined && r[k] !== '');
+    const cols = [
+      { h: '포인트', w: 1.5, f: (r) => r.no, align: 'left' },
+      { h: '종류', w: 1.0, f: (r) => r.kind, show: true },
+      { h: '이전 측정', w: 1.5, f: (r) => (r.prev ? `${fmt(r.prev.value)} (${r.prev.date})` : '-'), show: m.rows.some((r) => r.prev) },
+      { h: '측정값', w: 1.0, f: (r) => (r.nt ? '미측정' : fmt(r.value)), bold: true, show: true },
+      { h: '부식율(mm/년)', w: 1.2, f: (r) => (r.rate === null ? '-' : fmt(r.rate, 3)), show: any('rate') },
+      { h: '잔여수명(년)', w: 1.2, f: (r) => (r.rl === null ? '-' : fmt(r.rl, 1)), show: any('rl') },
+      { h: '최소요구', w: 1.0, f: (r) => (r.tmin === null ? '-' : fmt(r.tmin)), show: any('tmin') },
+      { h: '여유', w: 1.0, f: (r) => (r.margin === null ? '-' : `${r.margin >= 0 ? '+' : ''}${fmt(r.margin)}`), show: any('margin') },
+      { h: '판정', w: 1.2, judge: true, show: true },
+      { h: '다음 검사', w: 1.3, f: (r) => r.next || '-', show: any('next') },
+      { h: '메모', w: 1.3, f: (r) => r.loc || '', show: any('loc') },
+    ].filter((c) => c.show);
+    const totalW = cols.reduce((a, c) => a + c.w, 0);
+    cols.forEach((c) => { c.px = (c.w / totalW) * INNER; });
+
+    ctx.fillStyle = '#f1f2f5';
+    ctx.fillRect(PAD, y, INNER, 30);
+    ctx.fillStyle = '#374151';
+    ctx.font = `700 11px ${FONT}`;
+    ctx.textAlign = 'center';
+    let cx = PAD;
+    for (const c of cols) { ctx.fillText(c.h, cx + c.px / 2, y + 15); cx += c.px; }
+    y += 30;
+    for (const r of m.rows) {
+      ctx.strokeStyle = '#e5e7eb';
+      ctx.beginPath(); ctx.moveTo(PAD, y + 28); ctx.lineTo(PAD + INNER, y + 28); ctx.stroke();
+      cx = PAD;
+      for (const c of cols) {
+        if (c.judge) {
+          const jv = JUDGE_VIEW[r.judge];
+          ctx.fillStyle = jv.color;
+          ctx.beginPath(); ctx.arc(cx + 12, y + 14, 5, 0, Math.PI * 2); ctx.fill();
+          ctx.textAlign = 'left';
+          ctx.font = `700 12px ${FONT}`;
+          ctx.fillText(jv.label, cx + 22, y + 14);
+        } else {
+          ctx.fillStyle = c.bold ? '#111' : '#374151';
+          ctx.font = `${c.bold ? 700 : 400} 12px ${FONT}`;
+          ctx.textAlign = c.align || 'center';
+          const tx = c.align === 'left' ? cx + 8 : cx + c.px / 2;
+          ctx.fillText(wrapText(ctx, c.f(r), c.px - 14), tx, y + 14);
+        }
+        cx += c.px;
+      }
+      y += 28;
+    }
+    y += 22;
   }
 
+  // 육안 점검 결과 (입력이 있을 때만)
+  if (m.visual) {
+    ctx.fillStyle = '#1f2430';
+    ctx.font = `700 14px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.fillText('육안 점검 결과', PAD, y + 8);
+    y += 26;
+    ctx.font = `400 13px ${FONT}`;
+    const lines = wrapLines(ctx, m.visual, INNER - 24, 12);
+    const boxH = 16 + lines.length * 20 + 12;
+    ctx.fillStyle = '#f8f9fb';
+    rrect(ctx, PAD, y, INNER, boxH, 8); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.textAlign = 'left';
+    lines.forEach((ln, i) => ctx.fillText(ln, PAD + 12, y + 16 + i * 20 + 10));
+    y += boxH + 22;
+  }
+
+  // 점검 사진 (있을 때만, 격자)
+  if (photos.length) {
+    ctx.fillStyle = '#1f2430';
+    ctx.font = `700 14px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(`점검 사진 (${photos.length}장)`, PAD, y + 8);
+    y += 26;
+    const cellW = (INNER - PHOTO_GAP * (PHOTO_COLS - 1)) / PHOTO_COLS;
+    photos.forEach((img, i) => {
+      const x = PAD + (i % PHOTO_COLS) * (cellW + PHOTO_GAP);
+      const yy = y + Math.floor(i / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP);
+      ctx.fillStyle = '#f1f2f5';
+      ctx.fillRect(x, yy, cellW, PHOTO_CELL_H);
+      const k = Math.min(cellW / img.width, PHOTO_CELL_H / img.height);
+      const dw = img.width * k, dh = img.height * k;
+      ctx.drawImage(img, x + (cellW - dw) / 2, yy + (PHOTO_CELL_H - dh) / 2, dw, dh);
+    });
+    y += Math.ceil(photos.length / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP) + 10;
+  }
+
+  // 하단: 판정 기준, 발행 시각
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#6b7280';
   ctx.font = `400 11px ${FONT}`;
+  for (const t of m.criteria) {
+    for (const ln of wrapLines(ctx, t, INNER, 3)) { ctx.fillText(ln, PAD, y + 8); y += 16; }
+  }
+  y += 8;
   ctx.textAlign = 'right';
-  ctx.fillText(`발행 ${m.issuedAt || ''} · ${APP}`, W - pad, end + 6);
-  return canvas;
+  ctx.fillText(`발행 ${m.issuedAt || ''} · ${APP}`, W - PAD, y + 8);
+  y += 32;
+
+  // 끝난 높이만큼 잘라서 돌려준다
+  const out = document.createElement('canvas');
+  out.width = W * scale;
+  out.height = Math.ceil(y * scale);
+  out.getContext('2d').drawImage(big, 0, 0);
+  return out;
 }
 
 /** JPEG 한 장을 담은 한 쪽짜리 PDF (A4 가로 너비에 맞춤) */

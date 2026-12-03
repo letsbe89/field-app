@@ -7,7 +7,7 @@ import { parseBase } from './base.js';
 import { buildExports, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
 import { uploadZip, isUploadUrl } from './upload.js';
 import * as R from './records.js';
-import { buildReportModel, drawReport, makePdf } from './report.js';
+import { buildInspectionModel, drawReport, makePdf } from './report.js';
 import { compressImage } from './image.js';
 
 const LIST_MAX = 60;
@@ -824,7 +824,7 @@ async function renderReport(eqId) {
   try {
     await ensureBlobs(item);
     const eq = S.idx.eqById.get(eqId);
-    const model = buildReportModel({ item, eq, ptsOfEq: S.idx.ptsByEq.get(eqId) || [], ptById: S.idx.ptById });
+    const model = buildInspectionModel({ item, eq, ptsOfEq: S.idx.ptsByEq.get(eqId) || [], ptById: S.idx.ptById, policy: S.D.policy, inspByPt: S.idx.inspByPt, today: S.idx.today });
     model.issuedAt = C.isoLocal().slice(0, 16).replace('T', ' ');
     const dw = item.draft.drawings.find((x) => x.blob);
     const img = dw ? await createImageBitmap(dw.blob) : null;
