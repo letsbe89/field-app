@@ -132,3 +132,10 @@ test('makePdf: PDF 구조가 맞다 (xref 위치가 실제 객체 위치와 같�
   }
   assert.ok(text.includes('/Filter /DCTDecode'));
 });
+
+test('buildInspectionModel: 점검자가 없는 입력은 "미지정"으로 나온다', () => {
+  const item = base({ p3: { value: '6', nt: false, judge: '', no: 'PT-03' } });
+  delete item.inspector;
+  assert.equal(build(item).inspector, '미지정');
+  assert.equal(build(base({ p3: { value: '6', nt: false, judge: '', no: 'PT-03' } })).inspector, '홍길동');
+});
