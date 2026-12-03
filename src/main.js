@@ -4,7 +4,7 @@ import { esc, rid, kb, fmt2, stamp, toast } from './util.js';
 import * as C from './calc.js';
 import * as db from './db.js';
 import { parseBase } from './base.js';
-import { buildExports, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
+import { buildExports, ensureIds, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
 import { uploadZip, isUploadUrl } from './upload.js';
 import * as R from './records.js';
 import { buildInspectionModel, drawReport, makePdf } from './report.js';
@@ -769,7 +769,11 @@ async function doExport(items) {
   renderExport();
   toast('파일 만드는 중…');
   try {
-    for (const it of items) await ensureBlobs(it);
+    for (const it of items) {
+      // 빠진 id가 있으면 채워서 저장한다(다음 내보내기에도 같은 id가 나가게)
+      if (ensureIds(it)) { touch(it); await db.putQueue(it); }
+      await ensureBlobs(it);
+    }
     S.exports = await buildExports(items, { app: APP, limit: S.uploadUrl ? UPLOAD_LIMIT : ZIP_LIMIT });
   } catch (e) {
     toast('파일을 만들지 못했습니다: ' + e.message);
