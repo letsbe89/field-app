@@ -131,3 +131,12 @@ code { font-size: 12px; background: var(--input); padding: 1px 4px; border-radiu
 .outbtns { display: flex; gap: 6px; flex: none; }
 .selbar label.nt { display: inline-flex; align-items: center; gap: 6px; color: var(--fg); font-size: 14px; }
 .selbar label.nt input { width: 20px; height: 20px; margin: 0; }
+
+/* 레포트 미리보기: 휴대폰에서 바깥 여백을 줄여 폭을 넓게 쓴다 */
+.rep-card { padding: 4px; margin-left: -4px; margin-right: -4px; }
+.rep-card img { width: 100%; height: auto; display: block; border-radius: 6px; }
+/* 새 버전 안내 */
+.upd { position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 50;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px;
+  background: #18181b; color: #fff; border-radius: 10px; font-size: 14px; }
+.upd .btn { white-space: nowrap; }

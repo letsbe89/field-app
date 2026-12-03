@@ -849,7 +849,7 @@ async function renderReport(eqId) {
   }
   app().innerHTML = `
     <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">레포트</h2></div>
-    <div class="card"><img src="${S.report.url}" alt="레포트 미리보기" style="width:100%;height:auto;display:block;border-radius:6px"></div>
+    <div class="card rep-card"><img src="${S.report.url}" alt="레포트 미리보기"></div>
     <div class="row2">
       <button class="btn pri" data-act="repSave" data-k="pdf">PDF 저장</button>
       <button class="btn" data-act="repSave" data-k="png">사진(PNG) 저장</button>
@@ -1129,6 +1129,39 @@ async function boot() {
 boot();
 window.addEventListener('online', () => syncNow());
 
+// 새 배포 알림: 대기 중인 새 서비스워커가 있으면 '새 버전 있음' 안내를 띄운다.
+// 사용자가 누르면 새 버전을 켜고 한 번만 새로고침한다(입력 중인 내용을 임의로 날리지 않도록).
+function showUpdateBanner(worker) {
+  if (document.getElementById('upd')) return;
+  const bar = document.createElement('div');
+  bar.id = 'upd';
+  bar.className = 'upd';
+  bar.innerHTML = '<span>새 버전이 있습니다</span><button class="btn pri" type="button">지금 적용</button>';
+  bar.querySelector('button').addEventListener('click', () => {
+    try { worker.postMessage('SKIP_WAITING'); } catch { location.reload(); }
+  });
+  document.body.appendChild(bar);
+}
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+  // 처음 방문(옛 워커 없음)에는 새로고침하지 않는다. 옛 워커가 있던 페이지만 새 버전으로 한 번 새로고침한다
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).then((reg) => {
+    const watch = (w) => {
+      if (w && navigator.serviceWorker.controller) showUpdateBanner(w);
+    };
+    watch(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      if (!w) return;
+      w.addEventListener('statechange', () => { if (w.state === 'installed') watch(w); });
+    });
+    // 앱을 다시 켜거나 탭을 돌아올 때 새 배포가 있는지 확인한다
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+  }).catch(() => {});
 }

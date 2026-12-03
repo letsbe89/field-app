@@ -125,7 +125,7 @@ export function buildInspectionModel({ item, eq, ptsOfEq = [], ptById, policy, i
 
 const FONT = '"Noto Sans KR","Malgun Gothic","Apple SD Gothic Neo","Noto Sans CJK KR","Noto Sans KR",sans-serif';
 const W = 800; // 논리 너비(px). 실제 그림은 scale배로 그린다
-const PAD = 24;
+const PAD = 16;
 const INNER = W - PAD * 2;
 
 function wrapText(ctx, text, maxW) {
@@ -168,8 +168,9 @@ function rrect(ctx, x, y, w, h, r) {
 }
 
 const PHOTO_COLS = 3;
-const PHOTO_CELL_H = 170;
-const PHOTO_GAP = 12;
+const PHOTO_GAP = 8;
+const PHOTO_ASPECT = 4 / 3; // 칸 가로:세로 — 사진은 칸을 꽉 채우고 넘치는 부분만 잘라낸다
+const DRAW_MAX_H = 600; // 도면이 세로로 너무 길면 이 높이까지만 쓴다
 
 /**
  * 레포트 캔버스를 그린다. 아래로 차례로 쌓고, 끝난 높이만큼 잘라서 돌려준다.
@@ -215,20 +216,17 @@ export function drawReport(m, image, photos = [], scale = 2) {
     ctx.font = `700 15px ${FONT}`;
     ctx.fillText(wrapText(ctx, value, cw - 16), x, yy + 36);
   });
-  y += Math.ceil(m.info.length / 4) * 52 + 8;
+  y += Math.ceil(m.info.length / 4) * 52 + 4;
   ctx.strokeStyle = '#e5e7eb';
   ctx.beginPath(); ctx.moveTo(PAD, y); ctx.lineTo(W - PAD, y); ctx.stroke();
-  y += 16;
+  y += 12;
 
-  // 도면 사진 (있을 때만, 마커 없이 원본 그대로)
+  // 도면 사진 (있을 때만): 가로를 꽉 채우고 사진 비율대로 높이를 정한다. 세로가 길면 DRAW_MAX_H까지만
   if (image) {
-    const ih = 280;
-    ctx.fillStyle = '#e5e7eb';
-    ctx.fillRect(PAD, y, INNER, ih);
-    const s = Math.min(INNER / image.width, ih / image.height);
-    const dw = image.width * s, dh = image.height * s;
-    ctx.drawImage(image, PAD + (INNER - dw) / 2, y + (ih - dh) / 2, dw, dh);
-    y += ih + 18;
+    const dh = Math.min(INNER * image.height / image.width, DRAW_MAX_H);
+    const dw = Math.min(INNER, dh * image.width / image.height);
+    ctx.drawImage(image, PAD + (INNER - dw) / 2, y, dw, dh);
+    y += dh + 12;
   }
 
   // 요약 카드 4
@@ -250,7 +248,7 @@ export function drawReport(m, image, photos = [], scale = 2) {
     ctx.font = `400 11px ${FONT}`;
     ctx.fillText(wrapText(ctx, c.sub, cardW - 20), x + 12, y + 68);
   });
-  y += sh + 22;
+  y += sh + 14;
 
   // 포인트별 측정 결과 (값이 하나라도 있는 열만)
   if (m.rows.length) {
@@ -307,7 +305,7 @@ export function drawReport(m, image, photos = [], scale = 2) {
       }
       y += 28;
     }
-    y += 22;
+    y += 14;
   }
 
   // 육안 점검 결과 (입력이 있을 때만)
@@ -325,27 +323,26 @@ export function drawReport(m, image, photos = [], scale = 2) {
     ctx.fillStyle = '#111';
     ctx.textAlign = 'left';
     lines.forEach((ln, i) => ctx.fillText(ln, PAD + 12, y + 16 + i * 20 + 10));
-    y += boxH + 22;
+    y += boxH + 14;
   }
 
-  // 점검 사진 (있을 때만, 격자)
+  // 점검 사진 (있을 때만, 격자). 칸은 4:3이고 사진으로 꽉 채운다(cover)
   if (photos.length) {
     ctx.fillStyle = '#1f2430';
     ctx.font = `700 14px ${FONT}`;
     ctx.textAlign = 'left';
     ctx.fillText(`점검 사진 (${photos.length}장)`, PAD, y + 8);
-    y += 26;
+    y += 24;
     const cellW = (INNER - PHOTO_GAP * (PHOTO_COLS - 1)) / PHOTO_COLS;
+    const cellH = Math.round(cellW / PHOTO_ASPECT);
     photos.forEach((img, i) => {
       const x = PAD + (i % PHOTO_COLS) * (cellW + PHOTO_GAP);
-      const yy = y + Math.floor(i / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP);
-      ctx.fillStyle = '#f1f2f5';
-      ctx.fillRect(x, yy, cellW, PHOTO_CELL_H);
-      const k = Math.min(cellW / img.width, PHOTO_CELL_H / img.height);
-      const dw = img.width * k, dh = img.height * k;
-      ctx.drawImage(img, x + (cellW - dw) / 2, yy + (PHOTO_CELL_H - dh) / 2, dw, dh);
+      const yy = y + Math.floor(i / PHOTO_COLS) * (cellH + PHOTO_GAP);
+      const k = Math.max(cellW / img.width, cellH / img.height);
+      const sw = cellW / k, sh2 = cellH / k;
+      ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh2) / 2, sw, sh2, x, yy, cellW, cellH);
     });
-    y += Math.ceil(photos.length / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP) + 10;
+    y += Math.ceil(photos.length / PHOTO_COLS) * (cellH + PHOTO_GAP) + 4;
   }
 
   // 하단: 판정 기준, 발행 시각
