@@ -110,11 +110,27 @@ function rrect(ctx, x, y, w, h, r) {
 }
 
 /** 레포트 모델과 도면 사진(ImageBitmap 또는 null)으로 캔버스를 그린다 */
-export function drawReport(m, image, scale = 2) {
+const PHOTO_COLS = 3;
+const PHOTO_CELL_H = 170;
+const PHOTO_GAP = 12;
+
+/** 점검 사진 섹션 높이(사진이 없으면 0) */
+function photoSectionH(n) {
+  return n ? 40 + Math.ceil(n / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP) : 0;
+}
+
+/**
+ * 레포트 캔버스를 그린다.
+ * @param image 도면 사진 ImageBitmap|null (마커 없이 그대로 보여 줌)
+ * @param photos 점검 사진 ImageBitmap[] (레포트 맨 아래 격자로 배치)
+ */
+export function drawReport(m, image, photos = [], scale = 2) {
   const pad = 24;
   const inner = W - pad * 2;
   const rowsH = Math.max(1, m.rows.length) * 28;
-  const H = 640 + 30 + rowsH + 120;
+  const tableEnd = 662 + rowsH;
+  const fy = tableEnd + 22; // 판정 기준 문구 시작 y
+  const H = fy + 40 + photoSectionH(photos.length) + 40;
   const canvas = document.createElement('canvas');
   canvas.width = W * scale;
   canvas.height = H * scale;
@@ -163,7 +179,7 @@ export function drawReport(m, image, scale = 2) {
   ctx.strokeStyle = '#e5e7eb';
   ctx.beginPath(); ctx.moveTo(pad, 196); ctx.lineTo(W - pad, 196); ctx.stroke();
 
-  // 도면 사진 + 측정 마커 (위치 정보가 없어 가로 중앙선에 고르게 배치)
+  // 도면 사진 (마커 없이 원본 그대로)
   const iy = 212, ih = 300, ix = pad, iw = inner;
   ctx.fillStyle = '#55566a';
   ctx.fillRect(ix, iy, iw, ih);
@@ -177,29 +193,6 @@ export function drawReport(m, image, scale = 2) {
     ctx.textAlign = 'center';
     ctx.fillText('도면 사진 없음', ix + iw / 2, iy + ih / 2);
   }
-  const marks = m.rows.filter((r) => r.value !== null);
-  marks.forEach((r, i) => {
-    const n = marks.length;
-    const cx = ix + iw * (n === 1 ? 0.5 : 0.18 + (0.64 * i) / (n - 1));
-    const cy = iy + ih * 0.5;
-    const col = JUDGE_VIEW[r.judge].color;
-    ctx.fillStyle = col;
-    ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `700 13px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText(String(i + 1), cx, cy + 0.5);
-    const label = fmt(r.value);
-    ctx.font = `700 13px ${FONT}`;
-    const lw = ctx.measureText(label).width + 14;
-    ctx.fillStyle = '#ffffff';
-    rrect(ctx, cx + 20, cy - 12, lw, 24, 6); ctx.fill();
-    ctx.fillStyle = '#111';
-    ctx.textAlign = 'left';
-    ctx.fillText(label, cx + 27, cy + 0.5);
-  });
-
   // 요약 카드 4
   const sy = 528, sh = 84, gap = 12, cardW = (inner - gap * 3) / 4;
   const sm = m.summary;
@@ -286,8 +279,7 @@ export function drawReport(m, image, scale = 2) {
     ry += 28;
   });
 
-  // 하단: 판정 기준, 발행 시각
-  const fy = ry + 22;
+  // 하단: 판정 기준, 점검 사진, 발행 시각
   ctx.textAlign = 'left';
   ctx.fillStyle = '#6b7280';
   ctx.font = `400 11px ${FONT}`;
@@ -296,8 +288,31 @@ export function drawReport(m, image, scale = 2) {
     '감육률 = (공칭두께 − 측정두께) ÷ 공칭두께 × 100 · 여유 = 측정두께 − 최소요구두께 · 기준 데이터에 값이 없으면 판정하지 않고 "미판정"',
   ];
   notes.forEach((t, i) => ctx.fillText(wrapText(ctx, t, inner), pad, fy + i * 16));
+
+  let end = fy + 40;
+  if (photos.length) {
+    const sy = fy + 40;
+    ctx.fillStyle = '#1f2430';
+    ctx.font = `700 14px ${FONT}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(`점검 사진 (${photos.length}장)`, pad, sy + 10);
+    const cellW = (inner - PHOTO_GAP * (PHOTO_COLS - 1)) / PHOTO_COLS;
+    photos.forEach((img, i) => {
+      const x = pad + (i % PHOTO_COLS) * (cellW + PHOTO_GAP);
+      const y = sy + 28 + Math.floor(i / PHOTO_COLS) * (PHOTO_CELL_H + PHOTO_GAP);
+      ctx.fillStyle = '#f1f2f5';
+      ctx.fillRect(x, y, cellW, PHOTO_CELL_H);
+      const k = Math.min(cellW / img.width, PHOTO_CELL_H / img.height);
+      const dw = img.width * k, dh = img.height * k;
+      ctx.drawImage(img, x + (cellW - dw) / 2, y + (PHOTO_CELL_H - dh) / 2, dw, dh);
+    });
+    end = sy + photoSectionH(photos.length);
+  }
+
+  ctx.fillStyle = '#6b7280';
+  ctx.font = `400 11px ${FONT}`;
   ctx.textAlign = 'right';
-  ctx.fillText(`발행 ${m.issuedAt || ''} · ${APP}`, W - pad, fy + 40);
+  ctx.fillText(`발행 ${m.issuedAt || ''} · ${APP}`, W - pad, end + 6);
   return canvas;
 }
 

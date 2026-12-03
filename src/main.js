@@ -828,7 +828,10 @@ async function renderReport(eqId) {
     model.issuedAt = C.isoLocal().slice(0, 16).replace('T', ' ');
     const dw = item.draft.drawings.find((x) => x.blob);
     const img = dw ? await createImageBitmap(dw.blob) : null;
-    const canvas = drawReport(model, img);
+    // 점검 사진(도면 제외) — 서버 입력의 사진도 ensureBlobs로 받아 둔 상태
+    const photos = [];
+    for (const x of item.draft.photos) if (x.blob) photos.push(await createImageBitmap(x.blob));
+    const canvas = drawReport(model, img, photos);
     const png = await canvasBlob(canvas, 'image/png');
     const jpg = await canvasBlob(canvas, 'image/jpeg', 0.92);
     const pdf = new Blob([makePdf(new Uint8Array(await jpg.arrayBuffer()), canvas.width, canvas.height)], { type: 'application/pdf' });
