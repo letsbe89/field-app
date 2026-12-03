@@ -13,7 +13,7 @@ globalThis.FileReader ??= class {
 const zip = async () => (await buildExports([{
   id: 'q1', eqId: 'e1', label: 'PR-202', base: { dataVersion: 1, exportedAt: '' },
   draft: { eqId: 'e1', date: '2026-12-02', method: 'UT', text: '점검', vals: {}, newPts: [], photos: [], drawings: [], ids: { visit: 'fv1' } },
-}], { now: new Date(2026, 11, 2, 14, 30) }))[0];
+}], { now: new Date('2026-12-02T14:30:00+09:00') }))[0];
 
 test('Apps Script: 정상 업로드는 폴더에 저장', async () => {
   const g = loadGas();

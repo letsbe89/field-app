@@ -31,7 +31,7 @@ function item(eq, { photos = 2, drawings = 1, size = 300000 } = {}) {
 
 test('ZIP이 요청서 4장 규칙을 통과하고 파일명이 영문', async () => {
   const items = base.equipment.slice(0, 3).map((e) => item(e));
-  const out = await buildExports(items, { inspector: '홍길동', app: '현장입력앱 1.0.0', now: new Date(2026, 11, 2, 14, 30) });
+  const out = await buildExports(items, { inspector: '홍길동', app: '현장입력앱 1.0.0', now: new Date('2026-12-02T14:30:00+09:00') });
   assert.equal(out.length, 1);
   assert.equal(out[0].name, 'eims-field_20261202-1430_3eq.zip');
   const b = await buf(out[0].blob);
@@ -55,7 +55,7 @@ test('다시 내보내면 id가 모두 같다', async () => {
 
 test('25MB를 넘으면 설비 단위로 나눈다', async () => {
   const items = base.equipment.slice(0, 4).map((e) => item(e, { photos: 9, drawings: 1, size: 900000 })); // 설비당 약 9MB
-  const out = await buildExports(items, { now: new Date(2026, 11, 2, 14, 30) });
+  const out = await buildExports(items, { now: new Date('2026-12-02T14:30:00+09:00') });
   assert.equal(out.length, 2);
   assert.deepEqual(out.map((o) => o.eqCount), [2, 2]);
   assert.match(out[0].name, /_2eq_1of2\.zip$/);
@@ -104,4 +104,36 @@ test('포탈 전체 문서(state)도 열 수 있다: 공장·공정 계산, PTA2
   // 사번·사진 등 개인정보·대용량 필드는 남기지 않는다
   const b = JSON.stringify(stateToBase(state));
   assert.ok(!b.includes('123456') && !b.includes('base64'));
+});
+
+test('kstIso: 기기 시간대와 상관없이 +09:00 한국 시각', async () => {
+  const { kstIso } = await import('../src/exporter.js');
+  assert.equal(kstIso(new Date('2026-12-02T05:30:00Z')), '2026-12-02T14:30:00+09:00');
+  assert.equal(kstIso(new Date('2026-12-31T20:00:00Z')), '2027-01-01T05:00:00+09:00');
+});
+
+test('ensureIds: 빠진 id만 채우고, 다시 불러도 같은 id를 쓴다', async () => {
+  const { ensureIds } = await import('../src/exporter.js');
+  const it = { eqId: 'e1', draft: { eqId: 'e1', text: '점검', photos: [], drawings: [], newPts: [],
+    vals: { pA: { value: '5', nt: false }, pB: { value: '', nt: true } }, ids: {} } };
+  let n = 0;
+  const mint = (p) => p + 'T' + (++n) + 'x'.repeat(12);
+  assert.equal(ensureIds(it, mint), true);
+  assert.ok(it.id && it.draft.ids.visit);
+  assert.ok(it.draft.ids.rpA && it.draft.ids.rpB, '미측정(nt) 기록에도 id가 있다');
+  const first = { ...it.draft.ids, id: it.id };
+  assert.equal(ensureIds(it, mint), false, '이미 있으면 바꾸지 않는다');
+  assert.deepEqual({ ...it.draft.ids, id: it.id }, first);
+});
+
+test('itemToBatch: 기존 포인트 id는 기준 데이터 값 그대로, 미측정 기록도 id 포함', async () => {
+  const { buildExports: be, ensureIds } = await import('../src/exporter.js');
+  const it = { id: 'q1', eqId: 'emx2ydzlawz0r', label: 'AD-561A', base: { dataVersion: 1, exportedAt: 'x' }, inspector: '홍길동',
+    draft: { eqId: 'emx2ydzlawz0r', date: '2026-12-02', method: 'UT', text: '', photos: [], drawings: [], newPts: [],
+      vals: { pmx2ydzla27rw: { value: '7.05', nt: false, judge: '', no: 'AD561A-S-01' }, pmx2ydzlaj790: { value: '', nt: true, judge: '', no: 'AD561A-H-01' } }, ids: {} } };
+  ensureIds(it);
+  const out = await be([it], { now: new Date('2026-12-02T14:30:00+09:00') });
+  const z = Buffer.from(await out[0].blob.arrayBuffer()).toString('latin1');
+  assert.ok(z.includes('pmx2ydzla27rw') && z.includes('pmx2ydzlaj790'));
+  assert.ok(z.includes('"createdAt": "2026-12-02T14:30:00+09:00"'));
 });
