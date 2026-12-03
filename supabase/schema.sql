@@ -9,3 +9,6 @@ create table if not exists public.inspections (
 );
 
 alter table public.inspections enable row level security;
+
+-- 새 프로젝트는 SQL로 만든 테이블에 API 역할 권한을 자동으로 주지 않으므로 records 함수(service_role)에만 권한을 준다.
+grant select, insert, update, delete on table public.inspections to service_role;
