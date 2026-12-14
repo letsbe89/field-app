@@ -243,7 +243,7 @@ function renderList() {
   app().innerHTML = `
     ${S.pendingBase ? `<div class="card warnbox">새 기준 데이터가 있습니다(${esc(stamp(S.pendingBase.meta.exportedAt))} · v${esc(S.pendingBase.meta.dataVersion ?? '-')}).
       아직 메일로 보내지 않은 입력이 있어 자동으로 바꾸지 않았습니다. <button class="link" data-act="applyPending">지금 바꾸기</button></div>` : ''}
-    ${isStale() && !S.pendingBase ? `<div class="card warnbox">기준 데이터가 ${STALE_DAYS}일 넘게 지났습니다. 포탈 담당자에게 최신 기준 데이터를 받으세요.</div>` : ''}
+    
     <div class="search">
       <input id="q" type="search" placeholder="설비번호·설비명 검색" value="${esc(S.q)}" autocomplete="off">
       <div class="chips">
