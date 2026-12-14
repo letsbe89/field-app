@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildExports, ZIP_LIMIT } from '../src/exporter.js';
+import { buildExports, ZIP_LIMIT, MAIL_LIMIT } from '../src/exporter.js';
 import { parseBase } from '../src/base.js';
 import { checkZip, readZip } from '../scripts/check-zip.mjs';
 import { makeSample } from '../scripts/sample-data.js';
@@ -61,6 +61,17 @@ test('25MB를 넘으면 설비 단위로 나눈다', async () => {
   assert.match(out[0].name, /_2eq_1of2\.zip$/);
   for (const o of out) {
     assert.ok(o.blob.size <= ZIP_LIMIT);
+    assert.deepEqual(checkZip(await buf(o.blob), base), []);
+  }
+});
+
+test('메일 한 통(14MB) 한도로 설비 단위로 나눈다', async () => {
+  const items = base.equipment.slice(0, 3).map((e) => item(e, { photos: 6, drawings: 1, size: 900000 })); // 설비당 약 6.3MB
+  const out = await buildExports(items, { now: new Date('2026-12-02T14:30:00+09:00'), limit: MAIL_LIMIT });
+  assert.deepEqual(out.map((o) => o.eqCount), [2, 1]);
+  for (const o of out) {
+    assert.ok(o.blob.size <= MAIL_LIMIT);
+    assert.equal(o.oversize, false);
     assert.deepEqual(checkZip(await buf(o.blob), base), []);
   }
 });
