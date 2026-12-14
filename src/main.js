@@ -1,12 +1,10 @@
 import './styles.css';
-import { APP, LIMITS, METHODS, STALE_DAYS } from './config.js';
+import { APP, LIMITS, METHODS, STALE_DAYS, MAIL_TO, MAIL_TAG } from './config.js';
 import { esc, rid, kb, fmt2, stamp, toast } from './util.js';
 import * as C from './calc.js';
 import * as db from './db.js';
 import { parseBase } from './base.js';
-import { buildExports, ensureIds, ZIP_LIMIT, UPLOAD_LIMIT } from './exporter.js';
-import { uploadZip, isUploadUrl } from './upload.js';
-import * as R from './records.js';
+import { buildExports, ensureIds, MAIL_LIMIT } from './exporter.js';
 import { buildInspectionModel, drawReport, makePdf } from './report.js';
 import { compressImage } from './image.js';
 
@@ -30,12 +28,7 @@ const S = {
   sel: new Set(),   // 내보내기 화면에서 고른 항목
   exports: [],      // 만든 ZIP [{name, blob, itemIds, eqCount, oversize, done}]
   busy: false,
-  uploadUrl: '',     // 구글 Apps Script 웹 앱 주소 (data/upload-config.json)
-  uploadCode: '',    // 업로드 코드 (기기에 보관)
   pendingBase: null, // 사이트에 새 기준 데이터가 있지만 안 내보낸 입력 때문에 보류
-  entryCode: '',     // 입장 코드(서버가 확인한 값, 기기에 보관)
-  recordsUrl: '',    // 입력 서버 주소 (data/upload-config.json의 recordsUrl)
-  pendingDeletes: new Set(), // 이 기기에서 지웠지만 아직 서버에 반영하지 않은 설비 번호
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -106,7 +99,7 @@ async function applyBase(parsed, how = '') {
 
 const confirmReplace = () => {
   const n = unexported().length;
-  return !S.D || !n || confirm(`아직 내보내지 않은 입력이 ${n}건 있습니다.\n기준 데이터를 바꿔도 입력은 남지만, 새 기준 데이터에 없는 설비·포인트는 수정할 수 없습니다.\n바꿀까요?`);
+  return !S.D || !n || confirm(`아직 메일로 보내지 않은 입력이 ${n}건 있습니다.\n기준 데이터를 바꿔도 입력은 남지만, 새 기준 데이터에 없는 설비·포인트는 수정할 수 없습니다.\n바꿀까요?`);
 };
 
 async function openBaseFile(file) {
@@ -151,28 +144,6 @@ async function checkSiteBase() {
   if (await applyBase(parsed, first ? '' : '최신 기준 데이터로 바꿈 · ') && S.view !== 'eq') route();
 }
 
-/** 업로드 주소는 사이트의 data/upload-config.json에서 받는다(관리자가 GitHub에서 한 번 설정) */
-async function loadUploadConfig() {
-  try {
-    const res = await fetch('./data/upload-config.json', { cache: 'no-store' });
-    if (!res.ok) return;
-    const j = await res.json();
-    const url = String(j.url || '').trim();
-    const next = isUploadUrl(url) ? url : '';
-    const rec = String(j.recordsUrl || '').trim();
-    const nextRec = R.isRecordsUrl(rec) ? rec : '';
-    if (nextRec !== S.recordsUrl) {
-      S.recordsUrl = nextRec;
-      await db.setKV('recordsUrl', nextRec).catch(() => {});
-    }
-    if (next !== S.uploadUrl) {
-      S.uploadUrl = next;
-      await db.setKV('uploadUrl', next).catch(() => {});
-      if (S.view === 'export') renderExport();
-    }
-  } catch { /* 오프라인이면 보관된 값 사용 */ }
-}
-
 async function reloadQueue() {
   S.queue = (await db.allQueue()).sort((a, b) => String(a.label).localeCompare(String(b.label), 'ko', { numeric: true }));
   renderBar();
@@ -211,7 +182,6 @@ function go(hash) {
 }
 
 function route() {
-  if (!S.entryCode) { S.view = 'gate'; return renderGate(); }
   const r = parseHash();
   if (S.view === 'eq' && !(r.view === 'eq' && r.id === S.ed?.eqId)) closeEditor();
   S.view = r.view;
@@ -232,8 +202,7 @@ function renderHeader() {
 
 function renderBar() {
   const n = unexported().length;
-  const w = S.queue.filter(R.isDirty).length + S.pendingDeletes.size;
-  $('#qcount').innerHTML = `저장 ${S.queue.length}건${n ? ` · <span class="hl">안 내보냄 ${n}</span>` : ''}${w ? ` · <span class="hl">서버 대기 ${w}</span>` : ''}`;
+  $('#qcount').innerHTML = `저장 ${S.queue.length}건${n ? ` · <span class="hl">안 보냄 ${n}</span>` : ''}`;
 }
 
 const baseFileInput = (label, cls = 'btn pri') =>
@@ -273,7 +242,7 @@ function renderList() {
   window.scrollTo(0, 0);
   app().innerHTML = `
     ${S.pendingBase ? `<div class="card warnbox">새 기준 데이터가 있습니다(${esc(stamp(S.pendingBase.meta.exportedAt))} · v${esc(S.pendingBase.meta.dataVersion ?? '-')}).
-      아직 내보내지 않은 입력이 있어 자동으로 바꾸지 않았습니다. <button class="link" data-act="applyPending">지금 바꾸기</button></div>` : ''}
+      아직 메일로 보내지 않은 입력이 있어 자동으로 바꾸지 않았습니다. <button class="link" data-act="applyPending">지금 바꾸기</button></div>` : ''}
     ${isStale() && !S.pendingBase ? `<div class="card warnbox">기준 데이터가 ${STALE_DAYS}일 넘게 지났습니다. 포탈 담당자에게 최신 기준 데이터를 받으세요.</div>` : ''}
     <div class="search">
       <input id="q" type="search" placeholder="설비번호·설비명 검색" value="${esc(S.q)}" autocomplete="off">
@@ -318,6 +287,9 @@ function renderResults() {
 
 // ───────────────────────── 설비 입력 ─────────────────────────
 
+/** 기기에 파일(blob)이 없는 사진·도면 수 */
+const missingImages = (d) => [...(d.photos || []), ...(d.drawings || [])].filter((x) => !x.blob).length;
+
 function blankDraft(eqId) {
   return { eqId, date: C.todayStr(), method: 'UT', vals: {}, newPts: [], text: '', photos: [], drawings: [], ids: {} };
 }
@@ -328,10 +300,14 @@ async function openEditor(eqId) {
   if (S.ed?.eqId !== eqId) {
     closeEditor();
     const item = S.queue.find((i) => i.eqId === eqId);
-    if (item) {
-      try { await ensureBlobs(item); } catch (e) { toast('사진을 받지 못했습니다: ' + e.message); return go('#/'); }
-    }
     const d = item ? structuredClone(item.draft) : blankDraft(eqId);
+    // 예전(서버 저장) 버전에서 서버에만 있던 사진·도면은 이 기기에 파일이 없다 — 빼고 알린다
+    const lost = missingImages(d);
+    if (lost) {
+      d.photos = d.photos.filter((x) => x.blob);
+      d.drawings = d.drawings.filter((x) => x.blob);
+      toast(`이 기기에 없는 사진·도면 ${lost}장은 빠졌습니다(예전 서버 저장분)`);
+    }
     for (const x of [...d.photos, ...d.drawings]) x.url = URL.createObjectURL(x.blob);
     S.ed = { ...d, qid: item?.id || null, exportedAt: item?.exportedAt || '', adding: null,
       inspector: item ? inspName(item) : (S.lastInspector || '') };
@@ -360,7 +336,7 @@ function renderEditor() {
     <div class="ed-head">
       <button class="btn ghost" data-act="back">‹ 설비 목록</button>
       ${S.queue.some((i) => i.eqId === ed.eqId) ? `<button class="btn" data-act="report" data-id="${esc(ed.eqId)}">레포트</button>` : ''}
-      ${ed.qid ? (ed.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(ed.exportedAt))}</span>` : '<span class="badge acc">저장됨</span>') : ''}
+      ${ed.qid ? (ed.exportedAt ? `<span class="badge ok">보냄 ${esc(stamp(ed.exportedAt))}</span>` : '<span class="badge acc">저장됨</span>') : ''}
     </div>
     <div class="card">
       <div class="eq-top"><b class="big">${esc(eq.tag)}</b></div>
@@ -371,7 +347,7 @@ function renderEditor() {
       <label>점검자 <input id="edInspector" maxlength="${LIMITS.inspector}" value="${esc(ed.inspector || '')}" placeholder="예: 홍길동"></label>
       <div class="muted small">이 입력을 한 사람의 이름입니다. 비워 두면 '미지정'으로 저장됩니다.</div>
     </div>
-    ${ed.exportedAt ? '<div class="card warnbox small">이미 내보낸 입력입니다. 고친 뒤 다시 내보내면 같은 id로 나가므로, 포탈에 이미 가져온 항목은 바뀌지 않고 건너뜁니다. 고친 내용은 포탈 담당자에게 알려 주세요.</div>' : ''}
+    ${ed.exportedAt ? '<div class="card warnbox small">이미 메일로 보낸 입력입니다. 고친 뒤 다시 보내면 같은 id로 나가므로, 포탈에 이미 가져온 항목은 바뀌지 않고 건너뜁니다. 고친 내용은 포탈 담당자에게 알려 주세요.</div>' : ''}
 
     <section class="card">
       <h2>① 도면 촬영 <span class="muted small" id="dwCount"></span></h2>
@@ -623,11 +599,10 @@ async function saveDraft() {
   const existing = S.queue.find((i) => i.eqId === S.ed.eqId);
   const item = {
     id: existing?.id || S.ed.qid || rid('q'), eqId: S.ed.eqId, label: curEq().tag, sub: r.sub,
-    savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 내보냄'
+    savedAt: C.isoLocal(), exportedAt: '', // 고치면 다시 '안 보냄'
     base: { dataVersion: S.meta.dataVersion, exportedAt: S.meta.exportedAt },
     draft: r.draft, rev: existing?.rev || 0, inspector: insp,
   };
-  touch(item);
   try {
     await db.putQueue(item);
   } catch (e) {
@@ -638,23 +613,19 @@ async function saveDraft() {
   S.dirty = false;
   toast('저장했습니다');
   go('#/');
-  syncNow();
 }
 
 async function clearItem(id) {
   const item = S.queue.find((i) => i.id === id);
   if (!item) return;
-  const warn = item.exportedAt ? '' : '\n아직 내보내지 않은 입력입니다!';
-  if (!confirm(`${item.label} 입력을 지울까요? 모든 사람의 화면에서도 지워지며 되돌릴 수 없습니다.${warn}`)) return;
+  const warn = item.exportedAt ? '' : '\n아직 메일로 보내지 않은 입력입니다!';
+  if (!confirm(`${item.label} 입력을 이 기기에서 지울까요? 되돌릴 수 없습니다.${warn}`)) return;
   await db.delQueue(id);
-  S.pendingDeletes.add(item.eqId);
-  await persistPendingDeletes();
   S.sel.delete(id);
   S.exports = [];
   await reloadQueue();
   if (S.view === 'eq') { S.dirty = false; go('#/'); } else renderExport();
   toast('지웠습니다');
-  syncNow();
 }
 
 // ───────────────────────── 내보내기 ─────────────────────────
@@ -664,12 +635,12 @@ function renderExport() {
   const canShare = !!navigator.canShare;
   const vq = visibleQueue();
   app().innerHTML = `
-    <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">저장된 입력 · 내보내기</h2></div>
+    <div class="ed-head"><button class="btn ghost" data-act="back">‹ 설비 목록</button><h2 class="inline">저장된 입력 · 메일로 보내기</h2></div>
     <div class="card">
-      <p class="muted small" style="margin:0 0 6px">점검자는 입력마다 정합니다. 아래 목록에서 점검자별로 골라 내보낼 수 있습니다.</p>
+      <p class="muted small" style="margin:0 0 6px">점검자는 입력마다 정합니다. 아래 목록에서 점검자별로 골라 보낼 수 있습니다.</p>
       ${inspSelect()}
-      ${S.uploadUrl ? `<label style="margin-top:8px">업로드 코드(관리자에게 받은 코드, 한 번만 입력)
-        <input id="uploadCode" value="${esc(S.uploadCode)}" autocomplete="off" autocapitalize="off" placeholder="업로드 코드"></label>` : ''}
+      <div class="muted small" style="margin-top:8px">받는 사람(포탈 담당자)</div>
+      <div class="row2" style="align-items:center"><b style="flex:1">${esc(MAIL_TO)}</b><button class="btn" data-act="copyMail">주소 복사</button></div>
       <div class="muted small" style="margin-top:6px">${S.meta
         ? `기준 데이터 ${esc(stamp(S.meta.exportedAt))} · v${esc(S.meta.dataVersion ?? '-')}${isStale() ? ' · <span class="err">오래됨</span>' : ''}`
         : '기준 데이터 없음'}</div>
@@ -684,21 +655,22 @@ function renderExport() {
         <input type="checkbox" class="qsel" data-id="${esc(i.id)}" ${S.sel.has(i.id) ? 'checked' : ''} aria-label="선택">
         <button class="tap qmain" data-act="open" data-id="${esc(i.eqId)}">
           <b>${esc(i.label)}</b>
-          ${i.exportedAt ? `<span class="badge ok">내보냄 ${esc(stamp(i.exportedAt))}</span>` : '<span class="badge acc">안 내보냄</span>'}
+          ${i.exportedAt ? `<span class="badge ok">보냄 ${esc(stamp(i.exportedAt))}</span>` : '<span class="badge acc">안 보냄</span>'}
           <div class="muted small">${esc(i.draft.date)} · 점검자 ${esc(inspLabel(i))} · ${esc(i.sub)}</div>
         </button>
         <button class="btn" data-act="report" data-id="${esc(i.eqId)}">레포트</button>
         <button class="btn ghost" data-act="delQ" data-id="${esc(i.id)}">입력 지우기</button>
       </div>`).join('')}
       <div class="row2">
-        <button class="btn" data-act="exportSel" ${S.sel.size && !S.busy ? '' : 'disabled'}>선택 ${S.uploadUrl ? '보내기' : '내보내기'}</button>
-        ${S.uploadUrl
-          ? `<button class="btn pri" data-act="exportAll" ${S.busy || !unexported().length ? 'disabled' : ''}>안 보낸 것 보내기 (${unexported().length})</button>`
-          : `<button class="btn pri" data-act="exportAll" ${S.busy ? 'disabled' : ''}>전체 내보내기</button>`}
+        <button class="btn" data-act="exportSel" ${S.sel.size && !S.busy ? '' : 'disabled'}>선택 파일 만들기</button>
+        <button class="btn pri" data-act="exportAll" ${S.busy || !unexported().length ? 'disabled' : ''}>안 보낸 것 파일 만들기 (${unexported().length})</button>
       </div>
       <div id="exportOut"></div>
-      <p class="muted small">${S.uploadUrl ? '[보내기]를 누르면 ZIP을 만들어 구글 드라이브 공용 폴더로 올립니다. 통신이 안 되면 연결된 곳에서 다시 누르세요. 이미 보낸 입력을 다시 보내려면 골라서 [선택 보내기]를 누르세요.<br>' : ''}내보낸 입력은 자동으로 지우지 않습니다. 포탈 담당자가 가져온 것을 확인한 뒤 [입력 지우기]로 정리하세요.
-        같은 입력을 다시 내보내도 같은 id라 포탈에 중복으로 들어가지 않습니다.${canShare ? '' : '<br>이 브라우저는 공유하기를 지원하지 않아 내려받기만 됩니다.'}</p>`
+      <p class="muted small">파일(ZIP)을 만든 뒤 [메일로 보내기]를 누르면 휴대폰 공유 화면이 열립니다. 회사 메일 앱을 고르고
+        받는 사람에 위 주소를 넣어 보내세요(공유로는 받는 사람을 미리 채울 수 없습니다). 메일 한 통에 ${Math.round(MAIL_LIMIT / 1e6)}MB를 넘지 않게 나눕니다.
+        이미 보낸 입력을 다시 보내려면 골라서 [선택 파일 만들기]를 누르세요.<br>
+        보낸 입력은 자동으로 지우지 않습니다. 포탈 담당자가 가져온 것을 확인한 뒤 [입력 지우기]로 정리하세요.
+        같은 입력을 다시 보내도 같은 id라 포탈에 중복으로 들어가지 않습니다.${canShare ? '' : '<br>이 브라우저는 공유하기를 지원하지 않습니다. [메일로 보내기]를 누르면 파일을 내려받고 새 메일을 엽니다 — 내려받은 파일을 첨부하세요.'}</p>`
     : '<div class="card empty muted">저장된 입력이 없습니다</div>'}`;
   renderExportOut();
 }
@@ -706,25 +678,17 @@ function renderExport() {
 function renderExportOut() {
   const el = $('#exportOut');
   if (!el || !S.exports.length) return;
-  const canShareFiles = (f) => {
-    try { return !!navigator.canShare?.({ files: [new File([f.blob], f.name, { type: 'application/zip' })] }); } catch { return false; }
-  };
-  const status = (f) => ({
-    uploading: '<span class="hl">올리는 중…</span>',
-    uploaded: '<span class="okc">드라이브에 올림 ✓</span>',
-    failed: `<span class="err">올리기 실패: ${esc(f.err)}</span>`,
-  }[f.status] || (f.done ? '<span class="okc">전달함</span>' : ''));
+  const status = (f) => (f.done ? '<span class="okc">메일 앱으로 넘김 — 메일 앱에서 보냈는지 확인하세요</span>' : '');
   el.innerHTML = `<div class="card outbox"><h2>만든 파일 ${S.exports.length}개</h2>
     ${S.exports.map((f, i) => `<div class="outrow">
       <div><b class="small">${esc(f.name)}</b><div class="muted small">설비 ${f.eqCount}기 · ${(f.blob.size / 1048576).toFixed(1)}MB
         ${f.oversize ? ' · <span class="err">한 설비가 한도를 넘어 나눌 수 없음</span>' : ''}</div>
         <div class="small">${status(f)}</div></div>
       <div class="outbtns">
-        ${S.uploadUrl && f.status === 'failed' ? `<button class="btn pri" data-act="upload" data-i="${i}">다시 올리기</button>` : ''}
-        ${canShareFiles(f) ? `<button class="btn" data-act="share" data-i="${i}">공유</button>` : ''}
-        <button class="btn${S.uploadUrl ? '' : ' pri'}" data-act="download" data-i="${i}">내려받기</button>
+        <button class="btn pri" data-act="mail" data-i="${i}">메일로 보내기</button>
+        <button class="btn" data-act="download" data-i="${i}">내려받기</button>
       </div></div>`).join('')}
-    <p class="muted small">${S.uploadUrl ? '올리기가 안 되면 [공유]·[내려받기]로 담당자에게 직접 보내도 됩니다.' : '메신저·메일로 포탈 담당자에게 보내세요.'}</p></div>`;
+    <p class="muted small">파일이 여러 개면 메일도 파일마다 한 통씩 보냅니다. 받는 사람: ${esc(MAIL_TO)}</p></div>`;
 }
 
 /** 한 파일의 입력이 모두 같은 점검자면 그 이름, 섞였으면 '' */
@@ -733,37 +697,12 @@ function commonInspector(ids) {
   return names.size === 1 ? [...names][0] : '';
 }
 
-/** 드라이브로 올리기. 성공하면 '내보냄' 처리 */
-async function uploadOne(f) {
-  if (!S.uploadUrl || f.status === 'uploading' || f.status === 'uploaded') return true;
-  f.status = 'uploading';
-  renderExportOut();
-  try {
-    await uploadZip(S.uploadUrl, { code: S.uploadCode.trim(), name: f.name, blob: f.blob, inspector: commonInspector(f.itemIds), count: f.eqCount });
-    f.status = 'uploaded';
-    await markExported(f);
-    return true;
-  } catch (e) {
-    f.status = 'failed';
-    f.err = e.message;
-    renderExportOut();
-    return !e.offline; // 오프라인이면 나머지도 안 되므로 멈춤
-  }
-}
-
-async function uploadAll() {
-  let ok = 0;
-  for (const f of S.exports) {
-    if (!(await uploadOne(f))) break;
-    if (f.status === 'uploaded') ok++;
-  }
-  const fail = S.exports.filter((f) => f.status === 'failed').length;
-  toast(fail ? `드라이브에 ${ok}개 올림 · 실패 ${fail}개` : `드라이브에 ${ok}개 올렸습니다`);
-}
-
 async function doExport(items) {
   if (!items.length || S.busy) return;
-  if (S.uploadUrl && !S.uploadCode.trim()) return toast('업로드 코드를 입력하세요');
+  const broken = items.filter((it) => missingImages(it.draft));
+  if (broken.length) {
+    return toast(`${broken.map((it) => it.label).join(', ')}: 이 기기에 없는 사진·도면이 있습니다. 입력을 열어 확인하고 다시 저장하세요`);
+  }
   S.busy = true;
   S.exports = []; // 이전 결과를 남겨 두면 옛 파일을 보낼 수 있음
   renderExport();
@@ -771,10 +710,9 @@ async function doExport(items) {
   try {
     for (const it of items) {
       // 빠진 id가 있으면 채워서 저장한다(다음 내보내기에도 같은 id가 나가게)
-      if (ensureIds(it)) { touch(it); await db.putQueue(it); }
-      await ensureBlobs(it);
+      if (ensureIds(it)) await db.putQueue(it);
     }
-    S.exports = await buildExports(items, { app: APP, limit: S.uploadUrl ? UPLOAD_LIMIT : ZIP_LIMIT });
+    S.exports = await buildExports(items, { app: APP, limit: MAIL_LIMIT });
   } catch (e) {
     toast('파일을 만들지 못했습니다: ' + e.message);
   } finally {
@@ -782,10 +720,9 @@ async function doExport(items) {
   }
   renderExport();
   $('#exportOut')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  if (S.uploadUrl && S.exports.length) await uploadAll();
 }
 
-/** 내려받기·공유를 했으면 그 파일의 설비들을 '내보냄'으로 */
+/** 메일 앱으로 넘기거나 내려받았으면 그 파일의 설비들을 '보냄'으로 */
 async function markExported(f) {
   f.done = true;
   const at = C.isoLocal();
@@ -793,13 +730,11 @@ async function markExported(f) {
     const it = S.queue.find((x) => x.id === id);
     if (it && !it.exportedAt) {
       it.exportedAt = at;
-      touch(it);
       await db.putQueue(it).catch(() => {});
     }
   }
   await reloadQueue();
   if (S.view === 'export') renderExport();
-  syncNow();
 }
 
 function download(f) {
@@ -814,14 +749,39 @@ function download(f) {
   markExported(f);
 }
 
-async function share(f) {
+// ── 메일로 보내기 ──
+// 휴대폰 공유(Web Share)로 ZIP을 회사 메일 앱에 첨부한다. 공유로는 받는 사람을 채울 수 없어 주소를 안내·복사한다.
+// 공유를 못 쓰면 파일을 내려받고 받는 사람·제목이 채워진 새 메일(mailto)을 연다(첨부는 사람이 한다).
+const mailSubject = (f) => `${MAIL_TAG} ${f.name.replace(/\.zip$/, '')} (설비 ${f.eqCount}기)`;
+function mailBody(f) {
+  const names = f.itemIds.map((id) => S.queue.find((x) => x.id === id)).filter(Boolean)
+    .map((it) => `- ${it.label} (${it.draft.date}, 점검자 ${inspLabel(it)})`);
+  return `현장 설비검사 입력 파일을 보냅니다.\n받는 사람: ${MAIL_TO}\n첨부: ${f.name}\n\n${names.join('\n')}\n\n포탈 [데이터 관리 › 현장 입력 ZIP 가져오기]로 반영해 주세요.\n(${APP})`;
+}
+
+async function copyMail() {
+  try { await navigator.clipboard.writeText(MAIL_TO); toast('주소를 복사했습니다'); } catch { toast(MAIL_TO); }
+}
+
+async function mail(f) {
   const file = new File([f.blob], f.name, { type: 'application/zip' });
-  try {
-    await navigator.share({ files: [file], title: f.name });
-    markExported(f);
-  } catch (e) {
-    if (e.name !== 'AbortError') toast('공유하지 못했습니다. 내려받기를 쓰세요');
+  let canFiles = false;
+  try { canFiles = !!navigator.canShare?.({ files: [file] }); } catch { /* 아래 대안 */ }
+  if (canFiles) {
+    navigator.clipboard?.writeText(MAIL_TO).catch(() => {});
+    try {
+      await navigator.share({ files: [file], title: mailSubject(f), text: mailBody(f) });
+      toast(`메일 앱에서 받는 사람(${MAIL_TO})을 넣어 보냈는지 확인하세요`);
+      return markExported(f);
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      toast('공유하지 못해 파일을 내려받고 새 메일을 엽니다');
+    }
   }
+  download(f);
+  setTimeout(() => {
+    location.href = `mailto:${MAIL_TO}?subject=${encodeURIComponent(mailSubject(f))}&body=${encodeURIComponent(mailBody(f) + '\n\n※ 내려받은 파일을 첨부해 주세요.')}`;
+  }, 600);
 }
 
 // ───────────────────────── 레포트 (배관 두께 측정 결과) ─────────────────────────
@@ -864,13 +824,12 @@ async function renderReport(eqId) {
   }
   app().innerHTML = '<div class="card empty muted">레포트 만드는 중…</div>';
   try {
-    await ensureBlobs(item);
     const eq = S.idx.eqById.get(eqId);
     const model = buildInspectionModel({ item, eq, ptsOfEq: S.idx.ptsByEq.get(eqId) || [], ptById: S.idx.ptById, policy: S.D.policy, inspByPt: S.idx.inspByPt, today: S.idx.today });
     model.issuedAt = C.isoLocal().slice(0, 16).replace('T', ' ');
     const dw = item.draft.drawings.find((x) => x.blob);
     const img = dw ? await createImageBitmap(dw.blob) : null;
-    // 점검 사진(도면 제외) — 서버 입력의 사진도 ensureBlobs로 받아 둔 상태
+    // 점검 사진(도면 제외)
     const photos = [];
     for (const x of item.draft.photos) if (x.blob) photos.push(await createImageBitmap(x.blob));
     const canvas = drawReport(model, img, photos);
@@ -907,7 +866,6 @@ document.addEventListener('click', async (e) => {
   if (!t) return;
   const { act, id, i, k, v } = t.dataset;
   switch (act) {
-    case 'enter': return enterWith($('#entryIn')?.value.trim() ?? '');
     case 'report': return go('#/report/' + encodeURIComponent(id));
     case 'repSave': return saveBlob(S.report[k], `${S.report.base}.${k === 'pdf' ? 'pdf' : 'png'}`);
     case 'repShare': return shareReport();
@@ -921,11 +879,11 @@ document.addEventListener('click', async (e) => {
     case 'delQ': return clearItem(id);
     case 'clearEq': return clearItem(S.ed.qid);
     case 'save': return saveDraft();
-    case 'exportAll': return doExport(S.uploadUrl ? unexported() : S.queue); // 드라이브로는 안 보낸 것만
+    case 'exportAll': return doExport(unexported()); // 안 보낸 것만
     case 'exportSel': return doExport(S.queue.filter((x) => S.sel.has(x.id)));
     case 'download': return download(S.exports[Number(i)]);
-    case 'share': return share(S.exports[Number(i)]);
-    case 'upload': { const f = S.exports[Number(i)]; await uploadOne(f); return toast(f.status === 'uploaded' ? '드라이브에 올렸습니다' : '올리지 못했습니다'); }
+    case 'mail': return mail(S.exports[Number(i)]);
+    case 'copyMail': return copyMail();
     case 'view': return viewer(S.ed[k][Number(i)].url, k === 'photos' ? '사진' : '새 도면');
     case 'delImg': {
       const [x] = S.ed[k].splice(Number(i), 1);
@@ -955,7 +913,6 @@ document.addEventListener('input', (e) => {
   const t = e.target;
   if (t.id === 'q') { S.q = t.value; return renderResults(); }
   if (t.id === 'edInspector') { if (S.ed) { S.ed.inspector = t.value; S.dirty = true; } return; }
-  if (t.id === 'uploadCode') { S.uploadCode = t.value; db.setKV('uploadCode', t.value).catch(() => {}); return; }
   if (!S.ed) return;
   if (t.classList.contains('val')) {
     const pid = t.dataset.pid;
@@ -1005,133 +962,9 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// ───────────────────────── 입장 · 서버 동기화 ─────────────────────────
-
-/** 고친 입력은 '서버에 아직 안 보낸 것'으로 표시 */
-function touch(it) {
-  it.rev = (it.rev || 0) + 1;
-  it.dirty = true;
-  return it;
-}
-
-function renderGate(msg = '') {
-  S.view = 'gate';
-  app().innerHTML = `<div class="card gate">
-    <h2>현장 설비검사</h2>
-    <p class="muted">현장 담당자에게 받은 입장 코드를 입력하세요.</p>
-    <label>입장 코드<input id="entryIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <div class="row2" style="margin-top:8px"><button class="btn pri" data-act="enter">입장</button></div>
-    <p class="err" id="gateMsg">${esc(msg)}</p>
-  </div>`;
-}
-
-function setGateMsg(m) {
-  const el = $('#gateMsg');
-  if (el) el.textContent = m;
-  else toast(m);
-}
-
-async function enterWith(code) {
-  if (!code) return setGateMsg('입장 코드를 입력하세요');
-  if (!S.recordsUrl) await loadUploadConfig();
-  if (!S.recordsUrl) return setGateMsg('설정을 받지 못했습니다. 인터넷 연결을 확인하세요');
-  try {
-    await R.checkEntry(S.recordsUrl, code);
-  } catch (e) {
-    return setGateMsg(e.offline ? '인터넷에 연결된 뒤 다시 입장하세요' : e.message);
-  }
-  S.entryCode = code;
-  await db.setKV('entryCode', code).catch(() => {});
-  await startApp();
-}
-
-/** 서버가 입장 코드를 거절하면 다시 입장 화면으로 */
-async function leaveEntry(msg) {
-  S.entryCode = '';
-  await db.setKV('entryCode', '').catch(() => {});
-  renderGate(msg);
-}
-
-async function persistPendingDeletes() {
-  await db.setKV('pendingDeletes', [...S.pendingDeletes]).catch(() => {});
-}
-
-/** 사진·도면이 기기에 없으면 서버에서 받아 둔다 */
-async function ensureBlobs(it) {
-  const need = [...it.draft.photos, ...it.draft.drawings].filter((x) => x.key && !x.blob);
-  if (!need.length) return;
-  if (!S.entryCode || !S.recordsUrl) throw new Error('인터넷에 연결된 상태에서 열어 주세요');
-  for (const x of need) x.blob = await R.getImage(S.recordsUrl, S.entryCode, x.key);
-  await db.putQueue(it);
-}
-
-/** 한 건을 서버에 보낸다. 보내는 사이 고쳤으면 '아직 안 보낸 것'으로 남긴다 */
-async function pushItem(it) {
-  const { recordsUrl: url, entryCode: code } = S;
-  const rev = it.rev;
-  const same = async () => (await db.getQueue(it.id))?.rev === rev;
-  const imgs = [...it.draft.photos, ...it.draft.drawings].filter((x) => !x.key && x.blob);
-  for (const x of imgs) {
-    const key = R.newImageKey(it.eqId);
-    await R.putImage(url, code, key, x.blob);
-    x.key = key;
-  }
-  if (imgs.length && (await same())) await db.putQueue(it);
-  const updatedAt = await R.saveRecord(url, code, R.toRemote(it));
-  if (await same()) {
-    it.dirty = false;
-    it.serverUpdatedAt = updatedAt;
-    await db.putQueue(it);
-  }
-}
-
-async function doSync() {
-  if (!navigator.onLine) return;
-  const { recordsUrl: url, entryCode: code } = S;
-  try {
-    for (const eqId of [...S.pendingDeletes]) {
-      await R.deleteRecord(url, code, eqId);
-      S.pendingDeletes.delete(eqId);
-      await persistPendingDeletes();
-    }
-    for (const it of S.queue.filter(R.isDirty)) await pushItem(it);
-    await reloadQueue();
-    const remote = await R.listRecords(url, code);
-    const { put, remove } = R.mergeRemote(S.queue, remote, S.pendingDeletes);
-    for (const it of put) await db.putQueue(it);
-    for (const id of remove) await db.delQueue(id);
-    if (put.length || remove.length) await reloadQueue();
-    if (put.length || remove.length) {
-      // 점검자 드롭다운도 새 이름이 생길 수 있으므로 먼저 갱신한다
-      if (S.view === 'list') { refreshInspSelect(); renderResults(); }
-      else if (S.view === 'export') renderExport();
-    }
-  } catch (e) {
-    if (e.auth) return leaveEntry('입장 코드가 맞지 않습니다. 다시 입장하세요.');
-    if (!e.offline) toast('서버 동기화 실패: ' + e.message);
-  }
-}
-
-let syncRun = null;
-let syncAgain = false;
-/** 동기화를 돌린다. 도는 중에 요청이 오면 끝난 뒤 한 번 더 돈다 */
-function syncNow() {
-  if (!S.entryCode || !S.recordsUrl) return Promise.resolve();
-  if (syncRun) {
-    syncAgain = true;
-    return syncRun;
-  }
-  syncRun = (async () => {
-    do {
-      syncAgain = false;
-      await doSync();
-    } while (syncAgain);
-  })().finally(() => { syncRun = null; });
-  return syncRun;
-}
+// ───────────────────────── 시작 준비 ─────────────────────────
 
 async function startApp() {
-  await loadUploadConfig();
   if (!S.D) {
     // 처음 열면 사이트에 올려 둔 기준 데이터를 자동으로 받는다
     app().innerHTML = '<div class="card empty muted">기준 데이터 받는 중…</div>';
@@ -1141,7 +974,6 @@ async function startApp() {
     route();
     checkSiteBase(); // 더 새 파일이 올라와 있으면 바꿈
   }
-  syncNow();
   // 저장 공간이 꽉 차도 브라우저가 임의로 지우지 않게 요청
   navigator.storage?.persist?.().catch(() => {});
 }
@@ -1150,27 +982,19 @@ async function startApp() {
 
 async function boot() {
   try {
-    const [base, last, insp, upUrl, upCode, recUrl, entry, pend] = await Promise.all([
-      db.getKV('base'), db.getKV('lastInspector'), db.getKV('inspector'), db.getKV('uploadUrl'), db.getKV('uploadCode'),
-      db.getKV('recordsUrl'), db.getKV('entryCode'), db.getKV('pendingDeletes'), reloadQueue(),
+    const [base, last, insp] = await Promise.all([
+      db.getKV('base'), db.getKV('lastInspector'), db.getKV('inspector'), reloadQueue(),
     ]);
     if (base?.D) setBase(base.D, base.meta);
     S.lastInspector = last || insp || ''; // 예전 'inspector' 값은 기본값으로 이어 쓴다
-    S.uploadUrl = isUploadUrl(upUrl) ? upUrl : '';
-    S.uploadCode = upCode || '';
-    S.recordsUrl = R.isRecordsUrl(recUrl) ? recUrl : '';
-    S.entryCode = String(entry || '');
-    S.pendingDeletes = new Set(Array.isArray(pend) ? pend : []);
   } catch (e) {
     toast('기기 저장소를 열 수 없습니다: ' + e.message);
   }
   renderBar();
-  if (!S.entryCode) return renderGate();
   return startApp();
 }
 
 boot();
-window.addEventListener('online', () => syncNow());
 
 // 새 배포 알림: 대기 중인 새 서비스워커가 있으면 '새 버전 있음' 안내를 띄운다.
 // 사용자가 누르면 새 버전을 켜고 한 번만 새로고침한다(입력 중인 내용을 임의로 날리지 않도록).

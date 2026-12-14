@@ -3,7 +3,7 @@ import { makeZip } from './zip.js';
 import { rid } from './util.js';
 
 export const ZIP_LIMIT = 25 * 1000 * 1000; // 25MB (메일 첨부 한도 고려)
-export const UPLOAD_LIMIT = 15 * 1000 * 1000; // 드라이브 업로드는 한 번에 15MB까지(base64로 약 20MB)
+export const MAIL_LIMIT = 14 * 1000 * 1000; // 메일 한 통 첨부 크기(회사 메일 한도를 고려해 14MB로 나눔)
 const pad2 = (n) => String(n).padStart(2, '0');
 
 /** 기기 시간대와 상관없이 항상 한국 시각(+09:00)으로 쓴다. 메인 시스템 표준 */
