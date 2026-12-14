@@ -667,7 +667,7 @@ function renderExport() {
       </div>
       <div id="exportOut"></div>
       <p class="muted small">파일(ZIP)을 만든 뒤 [메일로 보내기]를 누르면 휴대폰 공유 화면이 열립니다. 회사 메일 앱을 고르고
-        받는 사람에 위 주소를 넣어 보내세요(공유로는 받는 사람을 미리 채울 수 없습니다). 메일 한 통에 ${Math.round(MAIL_LIMIT / 1e6)}MB를 넘지 않게 나눕니다.
+        받는 사람에 위 주소를 넣고, 제목 칸을 눌러 [붙여넣기] 하세요(공유로는 받는 사람과 제목을 미리 채울 수 없어서, 누를 때 제목을 복사해 둡니다). 제목을 비워 보내도 본문 첫 줄에 같은 제목이 들어갑니다. 메일 한 통에 ${Math.round(MAIL_LIMIT / 1e6)}MB를 넘지 않게 나눕니다.
         이미 보낸 입력을 다시 보내려면 골라서 [선택 파일 만들기]를 누르세요.<br>
         보낸 입력은 자동으로 지우지 않습니다. 포탈 담당자가 가져온 것을 확인한 뒤 [입력 지우기]로 정리하세요.
         같은 입력을 다시 보내도 같은 id라 포탈에 중복으로 들어가지 않습니다.${canShare ? '' : '<br>이 브라우저는 공유하기를 지원하지 않습니다. [메일로 보내기]를 누르면 파일을 내려받고 새 메일을 엽니다 — 내려받은 파일을 첨부하세요.'}</p>`
@@ -756,7 +756,7 @@ const mailSubject = (f) => `${MAIL_TAG} ${f.name.replace(/\.zip$/, '')} (설비 
 function mailBody(f) {
   const names = f.itemIds.map((id) => S.queue.find((x) => x.id === id)).filter(Boolean)
     .map((it) => `- ${it.label} (${it.draft.date}, 점검자 ${inspLabel(it)})`);
-  return `현장 설비검사 입력 파일을 보냅니다.\n받는 사람: ${MAIL_TO}\n첨부: ${f.name}\n\n${names.join('\n')}\n\n포탈 [데이터 관리 › 현장 입력 ZIP 가져오기]로 반영해 주세요.\n(${APP})`;
+  return `${mailSubject(f)}\n\n현장 설비검사 입력 파일을 보냅니다.\n받는 사람: ${MAIL_TO}\n첨부: ${f.name}\n\n${names.join('\n')}\n\n포탈 [데이터 관리 › 현장 입력 ZIP 가져오기]로 반영해 주세요.\n(${APP})`;
 }
 
 async function copyMail() {
@@ -768,10 +768,10 @@ async function mail(f) {
   let canFiles = false;
   try { canFiles = !!navigator.canShare?.({ files: [file] }); } catch { /* 아래 대안 */ }
   if (canFiles) {
-    navigator.clipboard?.writeText(MAIL_TO).catch(() => {});
+    navigator.clipboard?.writeText(mailSubject(f)).catch(() => {});
     try {
       await navigator.share({ files: [file], title: mailSubject(f), text: mailBody(f) });
-      toast(`메일 앱에서 받는 사람(${MAIL_TO})을 넣어 보냈는지 확인하세요`);
+      toast(`제목을 복사해 두었습니다. 제목 칸에 붙여 넣고 받는 사람(${MAIL_TO})을 확인하세요`);
       return markExported(f);
     } catch (e) {
       if (e.name === 'AbortError') return;
