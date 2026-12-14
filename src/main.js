@@ -277,7 +277,7 @@ function renderResults() {
       <button class="card eq" data-act="open" data-id="${esc(e.id)}">
         <div class="eq-top"><b>${esc(e.tag)}</b>
           ${it ? '<span class="badge acc">입력됨</span>' : ''}
-          ${due ? `<span class="badge warn">검사 도래 ${due}</span>` : ''}</div>
+          </div>
         <div class="eq-name">${esc(e.name)}</div>
         <div class="muted small">${[e.plant, e.type, e.grade ? e.grade + '등급' : '', `포인트 ${n}`].filter(Boolean).map(esc).join(' · ')}</div>
         ${it ? `<div class="muted small">점검자 ${esc(inspLabel(it))}</div>` : ''}
@@ -412,7 +412,7 @@ function pointRow(p) {
     <div class="pt-top">
       <span class="dot ${C.rlLevel(a?.rl ?? null)}"></span><b>${esc(p.no)}</b>
       <span class="muted small">${esc(p.kind)}</span>
-      ${due ? '<span class="badge warn">도래</span>' : ''}
+      
       ${fresh ? `<span class="badge acc">신규</span><button class="link" data-act="delPt" data-id="${esc(p.id)}">빼기</button>` : ''}
     </div>
     <div class="muted small">${sub.map(esc).join(' · ')}</div>
