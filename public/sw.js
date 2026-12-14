@@ -1,6 +1,6 @@
 // 앱 화면(HTML·JS·CSS·아이콘)을 보관해 네트워크 없이도 열리게 한다(요청서 2-5).
 // 네트워크 우선 → 실패하면 보관본. 처음 설치할 때 index.html이 가리키는 파일을 미리 받아 둔다.
-const CACHE = 'field-shell-v3';
+const CACHE = 'field-shell-v4';
 const SCOPE = new URL(self.registration.scope);
 
 async function precache() {
